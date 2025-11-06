@@ -1,0 +1,30 @@
+[2025-11-06 23:58:12] INFO SS listening on 6800
+[2025-11-07 00:13:59] INFO SS listening on 6000
+[2025-11-07 00:19:21] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 00:19:21] INFO SS listening on 6000
+[2025-11-07 00:20:10] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 00:20:10] INFO SS listening on 6000
+[2025-11-07 00:37:42] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 00:37:42] INFO SS listening on 6000
+[2025-11-07 00:50:31] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 00:50:31] INFO SS listening on 6000
+[2025-11-07 01:11:28] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 01:11:28] INFO SS listening on 6000
+[2025-11-07 01:11:59] INFO REQ from 127.0.0.1:40122 -> DELETE bjp.txt
+[2025-11-07 01:11:59] INFO DELETE bjp.txt -> OK
+[2025-11-07 01:12:21] INFO REQ from 127.0.0.1:41500 -> CREATE bjp.txt ujjwal
+[2025-11-07 01:14:36] INFO REQ from 127.0.0.1:60162 -> WRITE bjp.txt 0 ujjwal
+[2025-11-07 01:14:36] INFO WRITE lock bjp.txt sidx=0 by ujjwal
+[2025-11-07 01:15:12] INFO WRITE commit bjp.txt by ujjwal -> len=16
+[2025-11-07 01:15:12] INFO REQ from 127.0.0.1:33772 -> READ bjp.txt
+[2025-11-07 01:15:12] INFO READ bjp.txt -> 16 bytes
+[2025-11-07 01:15:21] INFO REQ from 127.0.0.1:60928 -> READ bjp.txt
+[2025-11-07 01:15:21] INFO READ bjp.txt -> 16 bytes
+[2025-11-07 01:21:42] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 01:21:42] INFO SS listening on 6000
+[2025-11-07 01:21:55] INFO REQ from 127.0.0.1:47656 -> READ bjp.txt
+[2025-11-07 01:21:55] INFO READ bjp.txt -> 16 bytes
+[2025-11-07 01:30:35] INFO Registered to NM 127.0.0.1:5000 for port 6000
+[2025-11-07 01:30:35] INFO SS listening on 6000
+[2025-11-07 01:30:50] INFO REQ from 127.0.0.1:36142 -> READ bjp.txt
+[2025-11-07 01:30:50] INFO READ bjp.txt -> 16 bytes

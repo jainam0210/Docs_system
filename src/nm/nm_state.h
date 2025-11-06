@@ -1,0 +1,61 @@
+#ifndef NM_STATE_H
+#define NM_STATE_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+#include "../common/hashmap.h"
+
+typedef struct Access {
+    char *user;
+    bool can_write; // implies read
+    struct Access *next;
+} Access;
+
+typedef struct FileMeta {
+    char *name;
+    char *owner;
+    size_t words;
+    size_t chars;
+    time_t created;
+    time_t modified;
+    time_t last_access;
+    char *last_accessor;
+    char *ss_host;
+    uint16_t ss_port;
+    Access *acl;
+} FileMeta;
+
+typedef struct StorageServer {
+    char *host;
+    uint16_t port;
+    int id;
+    struct StorageServer *next;
+} StorageServer;
+
+typedef struct NMState {
+    HashMap *files; // key: filename -> FileMeta*
+    HashMap *users; // username -> (void*)1
+    StorageServer *ss_list;
+    int next_ss_id;
+    char data_dir[512];
+} NMState;
+
+NMState *nm_state_load(const char *data_dir);
+void nm_state_save(NMState *st);
+void nm_state_free(NMState *st);
+
+FileMeta *nm_get_file(NMState *st, const char *name);
+FileMeta *nm_create_file(NMState *st, const char *name, const char *owner, const char *ss_host, uint16_t ss_port);
+bool nm_delete_file(NMState *st, const char *name);
+
+bool nm_user_has_read(FileMeta *fm, const char *user);
+bool nm_user_has_write(FileMeta *fm, const char *user);
+void nm_acl_grant(FileMeta *fm, const char *user, bool write);
+void nm_acl_revoke(FileMeta *fm, const char *user);
+
+void nm_register_user(NMState *st, const char *user);
+void nm_add_ss(NMState *st, const char *host, uint16_t port);
+StorageServer *nm_pick_ss(NMState *st);
+
+#endif // NM_STATE_H

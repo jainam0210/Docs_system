@@ -1,0 +1,40 @@
+[2025-11-06 23:39:51] INFO NM listening on port 5000
+[2025-11-06 23:58:12] INFO NM listening on port 5800
+[2025-11-07 00:13:38] INFO NM listening on port 5000
+[2025-11-07 00:14:28] INFO NM listening on port 5000
+[2025-11-07 00:14:38] INFO Client registered: jainam
+[2025-11-07 00:19:18] INFO NM listening on port 5000
+[2025-11-07 00:20:05] INFO NM listening on port 5000
+[2025-11-07 00:20:50] INFO Client registered: ujjwal
+[2025-11-07 00:23:40] INFO Client registered: ujjwal
+[2025-11-07 00:26:22] INFO Client registered: ujjwal
+[2025-11-07 00:27:57] INFO Client registered: ujjwal
+[2025-11-07 00:37:33] INFO NM listening on port 5000
+[2025-11-07 00:38:13] INFO Client registered: ujjwal\
+[2025-11-07 00:40:55] INFO Client registered: ujjwal
+[2025-11-07 00:50:21] INFO NM listening on port 5000
+[2025-11-07 00:50:46] INFO Client registered: ujjwal
+[2025-11-07 01:11:23] INFO NM listening on port 5000
+[2025-11-07 01:11:28] INFO REGISTER_SS from 127.0.0.1:44616 -> port=6000
+[2025-11-07 01:11:37] INFO REQ user=- from 127.0.0.1:44624 -> REGISTER ujjwal
+[2025-11-07 01:11:37] INFO Client registered: ujjwal
+[2025-11-07 01:11:59] INFO REQ user=ujjwal from 127.0.0.1:44624 -> DELETE bjp.txt
+[2025-11-07 01:12:21] INFO REQ user=ujjwal from 127.0.0.1:44624 -> CREATE bjp.txt
+[2025-11-07 01:14:36] INFO REQ user=ujjwal from 127.0.0.1:44624 -> WRITE bjp.txt 0
+[2025-11-07 01:15:21] INFO REQ user=ujjwal from 127.0.0.1:44624 -> READ bjp.txt
+[2025-11-07 01:21:26] INFO NM listening on port 5000
+[2025-11-07 01:21:39] INFO NM listening on port 5000
+[2025-11-07 01:21:42] INFO REGISTER_SS from 127.0.0.1:42884 -> port=6000
+[2025-11-07 01:21:48] INFO REQ user=- from 127.0.0.1:42898 -> REGISTER ujjwal
+[2025-11-07 01:21:48] INFO Client registered: ujjwal
+[2025-11-07 01:21:55] INFO REQ user=ujjwal from 127.0.0.1:42898 -> READ bjp.txt
+[2025-11-07 01:30:32] INFO NM listening on port 5000
+[2025-11-07 01:30:35] INFO REGISTER_SS from 127.0.0.1:46534 -> port=6000
+[2025-11-07 01:30:42] INFO REQ user=- from 127.0.0.1:53372 -> REGISTER ujjwal
+[2025-11-07 01:30:42] INFO Client registered: ujjwal
+[2025-11-07 01:30:50] INFO REQ user=ujjwal from 127.0.0.1:53372 -> READ bjp.txt
+[2025-11-07 01:30:50] INFO REQ user=- from 127.0.0.1:33536 -> REGISTER ujjwal
+[2025-11-07 01:30:50] INFO Client registered: ujjwal
+[2025-11-07 01:32:21] INFO REQ user=ujjwal from 127.0.0.1:33536 -> INFO bjp.txt
+[2025-11-07 01:33:33] INFO REQ user=ujjwal from 127.0.0.1:33536 -> ADDACCESS -R bjp.txt jainam
+[2025-11-07 01:34:10] INFO REQ user=ujjwal from 127.0.0.1:33536 -> REMACCESS bjp.txt jainam

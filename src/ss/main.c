@@ -117,8 +117,8 @@ static void *client_thread(void *arg) {
             // lock
             fr->locked = true; fr->locked_idx = sidx; snprintf(fr->locked_by, sizeof(fr->locked_by), "%s", user);
             log_info("WRITE lock %s sidx=%d by %s", fname, sidx, user);
-            // backup current for undo (once per session)
-            if (!fu_exists(fr->prev_path)) fu_copy_file(fr->path, fr->prev_path);
+            // backup current state for undo (always overwrite to capture latest state)
+            fu_copy_file(fr->path, fr->prev_path);
             // ack lock acceptance
             su_send_line(fd, "OK");
             // Buffer edit lines until ETIRW

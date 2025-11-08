@@ -155,6 +155,26 @@ void nm_add_ss(NMState *st, const char *host, uint16_t port) {
 }
 
 StorageServer *nm_pick_ss(NMState *st) {
-    // simple: pick head (first registered)
-    return st->ss_list;
+    // Round-robin load balancing based on number of existing files
+    if (!st->ss_list) return NULL;
+    
+    // Count total SSs
+    int count = 0;
+    StorageServer *s = st->ss_list;
+    while (s) { count++; s = s->next; }
+    
+    if (count == 0) return NULL;
+    if (count == 1) return st->ss_list;
+    
+    // Use total file count for round-robin
+    int file_count = st->files->size;
+    
+    // Pick SS using modulo
+    int target_idx = file_count % count;
+    s = st->ss_list;
+    for (int i = 0; i < target_idx; i++) {
+        s = s->next;
+    }
+    
+    return s;
 }

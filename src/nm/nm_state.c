@@ -145,6 +145,10 @@ void nm_register_user(NMState *st, const char *user) {
     hm_put(st->users, user, (void*)1, NULL);
 }
 
+bool nm_user_exists(NMState *st, const char *user) {
+    return hm_get(st->users, user) != NULL;
+}
+
 void nm_add_ss(NMState *st, const char *host, uint16_t port) {
     StorageServer *ss = (StorageServer*)calloc(1, sizeof(StorageServer));
     ss->host = strdup(host);

@@ -4,10 +4,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 static void free_frec(void *p) {
     FileRec *fr = (FileRec*)p;
     if (!fr) return;
+    // Free all locks
+    SentenceLock *lock = fr->locks;
+    while (lock) {
+        SentenceLock *next = lock->next;
+        free(lock);
+        lock = next;
+    }
+    // Free all undo flashcards
+    UndoFlashcard *undo = fr->undo_stack;
+    while (undo) {
+        UndoFlashcard *next = undo->next;
+        free(undo->content);
+        free(undo);
+        undo = next;
+    }
     free(fr->name);
     free(fr->path);
     free(fr->prev_path);
@@ -37,7 +53,8 @@ FileRec *ss_get_or_create_file(SSState *st, const char *name) {
     fr->path = strdup(p);
     char q[1024]; snprintf(q, sizeof(q), "%s/files/.%s.prev", st->root, name);
     fr->prev_path = strdup(q);
-    fr->locked = false; fr->locked_idx = -1; fr->locked_by[0] = '\0';
+    fr->locks = NULL;  // Initialize lock list as empty
+    fr->undo_stack = NULL;  // Initialize undo stack as empty
     hm_put(st->files, fr->name, fr, NULL);
     if (!fu_exists(fr->path)) fu_write_all(fr->path, "", 0);
     return fr;

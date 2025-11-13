@@ -3,16 +3,31 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "../common/hashmap.h"
+
+// Represents a lock on a specific sentence
+typedef struct SentenceLock {
+    int sentence_idx;
+    char user[128];
+    struct SentenceLock *next;
+} SentenceLock;
+
+// Represents a version/flashcard for UNDO (stack of previous states)
+typedef struct UndoFlashcard {
+    char *content;           // Backup of file content
+    char user[128];          // User who made the change
+    time_t timestamp;        // When the change was made
+    struct UndoFlashcard *next;  // Next older version
+} UndoFlashcard;
 
 typedef struct FileRec {
     char *name;
     char *path;      // content path
-    char *prev_path; // undo previous version
-    bool locked;
-    int locked_idx;
-    char locked_by[128];
+    char *prev_path; // undo previous version (deprecated, keeping for compatibility)
+    SentenceLock *locks;  // Linked list of sentence locks
+    UndoFlashcard *undo_stack;  // Stack of previous versions for UNDO
 } FileRec;
 
 typedef struct SSState {

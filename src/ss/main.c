@@ -22,6 +22,99 @@ static SSState *G_ST = NULL;
 static char G_NM_HOST[128];
 static uint16_t G_NM_PORT = 0;
 static uint16_t G_SS_PORT = 0;
+static pthread_mutex_t G_LOCK_MUTEX = PTHREAD_MUTEX_INITIALIZER;
+
+// Helper functions for sentence-level locking
+static bool is_sentence_locked(FileRec *fr, int sentence_idx, const char *user) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    for (SentenceLock *lock = fr->locks; lock; lock = lock->next) {
+        if (lock->sentence_idx == sentence_idx) {
+            // Sentence is locked - check if it's by the same user
+            bool same_user = (strcmp(lock->user, user) == 0);
+            pthread_mutex_unlock(&G_LOCK_MUTEX);
+            return !same_user;  // Locked by different user = true, same user = false
+        }
+    }
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+    return false;  // Not locked
+}
+
+static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    // Check if already locked by someone else
+    for (SentenceLock *lock = fr->locks; lock; lock = lock->next) {
+        if (lock->sentence_idx == sentence_idx && strcmp(lock->user, user) != 0) {
+            pthread_mutex_unlock(&G_LOCK_MUTEX);
+            return false;  // Already locked by different user
+        }
+    }
+    // Add lock
+    SentenceLock *new_lock = (SentenceLock*)malloc(sizeof(SentenceLock));
+    new_lock->sentence_idx = sentence_idx;
+    snprintf(new_lock->user, sizeof(new_lock->user), "%s", user);
+    new_lock->next = fr->locks;
+    fr->locks = new_lock;
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+    return true;
+}
+
+static void unlock_sentence(FileRec *fr, int sentence_idx, const char *user) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    SentenceLock *prev = NULL;
+    SentenceLock *curr = fr->locks;
+    while (curr) {
+        if (curr->sentence_idx == sentence_idx && strcmp(curr->user, user) == 0) {
+            if (prev) {
+                prev->next = curr->next;
+            } else {
+                fr->locks = curr->next;
+            }
+            free(curr);
+            pthread_mutex_unlock(&G_LOCK_MUTEX);
+            return;
+        }
+        prev = curr;
+        curr = curr->next;
+    }
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+}
+
+static bool is_file_locked(FileRec *fr) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    bool locked = (fr->locks != NULL);
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+    return locked;
+}
+
+// Helper functions for undo flashcard stack
+static void push_undo_flashcard(FileRec *fr, const char *content, const char *user) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    UndoFlashcard *card = (UndoFlashcard*)malloc(sizeof(UndoFlashcard));
+    card->content = strdup(content);
+    snprintf(card->user, sizeof(card->user), "%s", user);
+    card->timestamp = time(NULL);
+    card->next = fr->undo_stack;  // Push to top of stack
+    fr->undo_stack = card;
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+}
+
+static char* pop_undo_flashcard(FileRec *fr, char *user_out, size_t user_out_size) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    if (!fr->undo_stack) {
+        pthread_mutex_unlock(&G_LOCK_MUTEX);
+        return NULL;  // No undo available
+    }
+    UndoFlashcard *card = fr->undo_stack;
+    fr->undo_stack = card->next;  // Pop from top
+    char *content = card->content;
+    if (user_out) {
+        snprintf(user_out, user_out_size, "%s", card->user);
+    }
+    free(card);  // Don't free content, it's returned to caller
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+    return content;
+}
+
 
 static int register_with_nm_retry(const char *nm_host, uint16_t nm_port, uint16_t ss_port) {
     // Try to register up to 30 times (~30s), 1s between attempts
@@ -92,7 +185,7 @@ static void *client_thread(void *arg) {
                     continue;
                 }
             }
-            if (fr->locked) { proto_send_err(fd, ERR_LOCKED, "Locked"); continue; }
+            if (is_file_locked(fr)) { proto_send_err(fd, ERR_LOCKED, "Locked"); continue; }
             if (ss_delete_file(G_ST, tok[1]) == 0) {
                 log_info("DELETE %s -> OK", tok[1]);
             }
@@ -101,10 +194,13 @@ static void *client_thread(void *arg) {
             if (tc < 4) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: WRITE <file> <sentence_index> <user>"); continue; }
             const char *fname = tok[1]; int sidx = atoi(tok[2]); const char *user = tok[3];
             FileRec *fr = ss_get_or_create_file(G_ST, fname);
-            if (fr->locked && (fr->locked_idx != sidx || strcmp(fr->locked_by, user)!=0)) {
-                proto_send_err(fd, ERR_LOCKED, "Sentence locked");
+            
+            // Check if this specific sentence is locked by someone else
+            if (is_sentence_locked(fr, sidx, user)) {
+                proto_send_err(fd, ERR_LOCKED, "Sentence locked by another user");
                 continue;
             }
+            
             // Load current content and sentence count to validate sidx
             size_t len0; char *content = fu_read_all(fr->path, &len0); if (!content) content = strdup("");
             const char *beg0[2048]; size_t sl0[2048];
@@ -114,11 +210,25 @@ static void *client_thread(void *arg) {
                 proto_send_err(fd, ERR_RANGE, "Sentence index out of range.");
                 continue;
             }
-            // lock
-            fr->locked = true; fr->locked_idx = sidx; snprintf(fr->locked_by, sizeof(fr->locked_by), "%s", user);
+            
+            // Lock this specific sentence
+            if (!lock_sentence(fr, sidx, user)) {
+                free(content);
+                proto_send_err(fd, ERR_LOCKED, "Failed to acquire lock");
+                continue;
+            }
+            
             log_info("WRITE lock %s sidx=%d by %s", fname, sidx, user);
-            // backup current state for undo (always overwrite to capture latest state)
-            fu_copy_file(fr->path, fr->prev_path);
+            
+            // Create undo flashcard: save current state BEFORE this write session
+            // Each WRITE session gets its own flashcard, allowing per-session undo
+            size_t backup_len;
+            char *backup_content = fu_read_all(fr->path, &backup_len);
+            if (!backup_content) backup_content = strdup("");
+            push_undo_flashcard(fr, backup_content, user);
+            free(backup_content);
+            log_info("UNDO flashcard created for %s by %s", fname, user);
+            
             // ack lock acceptance
             su_send_line(fd, "OK");
             // Buffer edit lines until ETIRW
@@ -130,17 +240,24 @@ static void *client_thread(void *arg) {
                 ssize_t m = su_recv_line(fd, edit, sizeof(edit));
                 if (m <= 0) {
                     // client/NM disconnected mid-write; unlock and discard changes
-                    fr->locked = false; fr->locked_idx = -1; fr->locked_by[0] = '\0';
+                    unlock_sentence(fr, sidx, user);
                     free(content);
                     // do not send response, connection is gone
                     break;
                 }
                 if (strcmp(edit, "ETIRW") == 0) {
+                    // CRITICAL: Re-read file to get current state (handles concurrent writes)
+                    // Other users may have modified other sentences while we held the lock on this sentence
+                    free(content); // Free stale content
+                    size_t current_len;
+                    content = fu_read_all(fr->path, &current_len);
+                    if (!content) content = strdup("");
+                    
                     // Commit buffered edits in a single apply step
                     const char *beg[2048]; size_t sl[2048];
                     int sc = split_sentences(content, beg, sl, 2048);
 
-                    // Extract base sentence
+                    // Extract base sentence from CURRENT file state
                     char *base = NULL;
                     if (sidx >= 0 && sidx < sc) {
                         base = (char*)malloc(sl[sidx]+1);
@@ -215,19 +332,35 @@ static void *client_thread(void *arg) {
                     for (int i=0;i<cnt;i++) free(edits[i].text);
                     free(edits);
 
+                    // CRITICAL: Check if new content contains sentence delimiters
+                    // If yes, we need to inform the NM to re-index the file
+                    int has_delimiter = (strpbrk(content, ".!?") != NULL);
+                    
                     // save and unlock
                     size_t clen = strlen(content);
                     fu_write_all(fr->path, content, clen);
-                    fr->locked = false; fr->locked_idx = -1; fr->locked_by[0] = '\0';
-                    log_info("WRITE commit %s by %s -> len=%zu", fname, user, clen);
+                    unlock_sentence(fr, sidx, user);
+                    log_info("WRITE commit %s sidx=%d by %s -> len=%zu sentences=%d%s", 
+                             fname, sidx, user, clen, sc,
+                             has_delimiter ? " (contains delimiters)" : "");
                     free(content);
-                    su_send_line(fd, "OK");
+                    
+                    if (has_delimiter) {
+                        // Send OK with a note that file now has multiple sentences
+                        su_send_line(fd, "OK File now contains sentence delimiters and may have new sentences");
+                    } else {
+                        su_send_line(fd, "OK");
+                    }
                     break;
                 }
                 // parse: <index> <text>
                 char *sp = strchr(edit, ' ');
                 if (!sp) continue;
                 *sp = '\0'; int widx = atoi(edit); const char *ins = sp + 1;
+                
+                // Allow text with delimiters - they will be handled during sentence reconstruction
+                // The system will automatically create new sentences when delimiters are present
+                
                 if (cnt == cap) { cap *= 2; edits = (Edit*)realloc(edits, sizeof(Edit)*cap); }
                 edits[cnt].idx = widx; edits[cnt].text = strdup(ins); cnt++;
                 if (widx <= last_idx_seen) {
@@ -239,9 +372,22 @@ static void *client_thread(void *arg) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileRec *fr = ss_get_file(G_ST, tok[1]);
             if (!fr) { proto_send_err(fd, ERR_NOT_FOUND, "No file"); continue; }
-            if (!fu_exists(fr->prev_path)) { proto_send_err(fd, ERR_CONFLICT, "No undo"); continue; }
-            fu_copy_file(fr->prev_path, fr->path);
-            remove(fr->prev_path);
+            
+            // Pop the most recent flashcard from the undo stack
+            char undo_user[128];
+            char *restored_content = pop_undo_flashcard(fr, undo_user, sizeof(undo_user));
+            if (!restored_content) {
+                proto_send_err(fd, ERR_CONFLICT, "No undo");
+                continue;
+            }
+            
+            // Restore the content from the flashcard
+            size_t restored_len = strlen(restored_content);
+            fu_write_all(fr->path, restored_content, restored_len);
+            log_info("UNDO %s - restored to state before write by %s (len=%zu)", 
+                     tok[1], undo_user, restored_len);
+            free(restored_content);
+            
             proto_send_ok(fd); su_send_line(fd, ".");
         } else if (strcmp(tok[0], "STREAM") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }

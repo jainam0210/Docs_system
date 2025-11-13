@@ -242,6 +242,11 @@ static void handle_client(int fd) {
             FileMeta *fm = nm_get_file(G_ST, tokens[2]);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
+            // Validate that target user exists
+            if (!nm_user_exists(G_ST, tokens[3])) {
+                proto_send_err(fd, ERR_NOT_FOUND, "Invalid user or user does not exist");
+                continue;
+            }
             nm_acl_grant(fm, tokens[3], write);
             nm_state_save(G_ST);
             proto_send_text_block(fd, "Access granted successfully!");
@@ -513,6 +518,11 @@ static void *conn_thread(void *arg) {
                 FileMeta *fm = nm_get_file(G_ST, tokens[2]);
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
+                // Validate that target user exists
+                if (!nm_user_exists(G_ST, tokens[3])) {
+                    proto_send_err(fd, ERR_NOT_FOUND, "Invalid user or user does not exist");
+                    continue;
+                }
                 nm_acl_grant(fm, tokens[3], write);
                 nm_state_save(G_ST);
                 proto_send_text_block(fd, "Access granted successfully!");

@@ -1,0 +1,52 @@
+# Compiled binaries
+bin/client
+bin/nm
+bin/ss
+bin/test_driver
+
+# Object files
+build/
+*.o
+*.a
+*.so
+
+# Log files
+*.log
+*.out
+
+# Test data directories
+nm_data/
+nm_data_test/
+ss_data/
+ss_data_test/
+
+# Temporary files
+*.tmp
+*.swp
+*.swo
+*~
+.*.swp
+.*.swo
+
+# Editor files
+.vscode/
+.idea/
+*.code-workspace
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Core dumps
+core
+core.*
+
+# Backup files
+*.bak
+*.backup
+*-backup
+*.prev
+
+# Test outputs
+/tmp/
+test_output/

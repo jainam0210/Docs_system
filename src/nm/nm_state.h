@@ -55,6 +55,7 @@ void nm_acl_grant(FileMeta *fm, const char *user, bool write);
 void nm_acl_revoke(FileMeta *fm, const char *user);
 
 void nm_register_user(NMState *st, const char *user);
+bool nm_user_exists(NMState *st, const char *user);
 void nm_add_ss(NMState *st, const char *host, uint16_t port);
 StorageServer *nm_pick_ss(NMState *st);
 

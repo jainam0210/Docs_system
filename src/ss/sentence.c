@@ -47,10 +47,28 @@ char *insert_words_into_sentence(const char *sentence, int index, const char *to
     // Build words list for existing sentence
     char *tmp = strdup(sentence);
     size_t slen = strlen(sentence);
+    
+    // Check if sentence ends with delimiter and preserve it
+    char delimiter = '\0';
+    if (slen > 0) {
+        char last = tmp[slen-1];
+        if (last == '.' || last == '!' || last == '?') {
+            delimiter = last;
+            tmp[--slen] = '\0';  // Remove delimiter temporarily
+        }
+    }
+    
     // Remove trailing newline or spaces
     while (slen>0 && isspace((unsigned char)tmp[slen-1])) { tmp[--slen]='\0'; }
+    
     char *words[4096];
     int wc = split_words(tmp, words, 4096);
+    
+    // Treat index 0 as index 1 (beginning of sentence) for user convenience
+    if (index == 0) index = 1;
+    // Convert from 1-based to 0-based for internal array indexing
+    index = index - 1;
+    
     if (index < 0) index = 0;
     if (index > wc) index = wc;
 
@@ -62,6 +80,7 @@ char *insert_words_into_sentence(const char *sentence, int index, const char *to
     size_t newlen = 0;
     for (int i=0;i<wc;i++) newlen += strlen(words[i]) + 1;
     for (int i=0;i<iwc;i++) newlen += strlen(iw[i]) + 1;
+    if (delimiter) newlen += 2;  // Space for delimiter
     if (newlen == 0) newlen = 1;
 
     char *out = (char*)malloc(newlen + 4);
@@ -76,6 +95,12 @@ char *insert_words_into_sentence(const char *sentence, int index, const char *to
     for (int i=index;i<wc;i++) { size_t l=strlen(words[i]); memcpy(out+pos, words[i], l); pos+=l; out[pos++]=' ';
     }
     if (pos>0 && out[pos-1]==' ') pos--; // trim last space
+    
+    // Re-add delimiter at the end if it existed
+    if (delimiter) {
+        out[pos++] = delimiter;
+    }
+    
     out[pos]='\0';
     free(tmp); free(ins);
     return out;

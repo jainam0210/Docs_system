@@ -23,6 +23,7 @@ NMState *nm_state_load(const char *data_dir) {
     st->users = hm_create(1024);
     st->ss_list = NULL;
     st->next_ss_id = 1;
+    pthread_mutex_init(&st->files_mutex, NULL);
 
     // simplistic persistence: one index file listing files and minimal metadata
     char idx[1024]; snprintf(idx, sizeof(idx), "%s/index.tsv", data_dir);
@@ -31,19 +32,48 @@ NMState *nm_state_load(const char *data_dir) {
 
     char *line = strtok(data, "\n");
     while (line) {
-        // name\towner\tss_host\tss_port
-        char name[256], owner[256], host[256]; int port=0;
-        if (sscanf(line, "%255[^\t]\t%255[^\t]\t%255[^\t]\t%d", name, owner, host, &port) == 4) {
+        // New format: name\towner\tss_host\tss_port\tacl_list
+        // acl_list is optional, comma-separated entries of user:perm, where perm is RW or R
+        char *dup = strdup(line);
+        char *save = NULL;
+        char *t_name = strtok_r(dup, "\t", &save);
+        char *t_owner = t_name ? strtok_r(NULL, "\t", &save) : NULL;
+        char *t_host = t_owner ? strtok_r(NULL, "\t", &save) : NULL;
+        char *t_port = t_host ? strtok_r(NULL, "\t", &save) : NULL;
+        char *t_acl  = t_port ? strtok_r(NULL, "\t", &save) : NULL;
+        if (t_name && t_owner && t_host && t_port) {
             FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
-            fm->name = strdup(name);
-            fm->owner = strdup(owner);
-            fm->ss_host = strdup(host);
-            fm->ss_port = (uint16_t)port;
+            fm->name = strdup(t_name);
+            fm->owner = strdup(t_owner);
+            fm->ss_host = strdup(t_host);
+            fm->ss_port = (uint16_t)atoi(t_port);
             fm->created = fm->modified = fm->last_access = time(NULL);
             hm_put(st->files, fm->name, fm, NULL);
             // grant owner RW by default
-            nm_acl_grant(fm, owner, true);
+            nm_acl_grant(fm, t_owner, true);
+            // parse ACL list if present
+            if (t_acl && *t_acl) {
+                char *acl_dup = strdup(t_acl);
+                char *save2 = NULL;
+                char *entry = strtok_r(acl_dup, ",", &save2);
+                while (entry) {
+                    // entry format: user:perm
+                    char *colon = strchr(entry, ':');
+                    if (colon && colon != entry) {
+                        *colon = '\0';
+                        const char *user = entry;
+                        const char *perm = colon + 1;
+                        bool canw = (strcmp(perm, "RW") == 0 || strcmp(perm, "W") == 0);
+                        if (strcmp(user, t_owner) != 0) {
+                            nm_acl_grant(fm, user, canw);
+                        }
+                    }
+                    entry = strtok_r(NULL, ",", &save2);
+                }
+                free(acl_dup);
+            }
         }
+        free(dup);
         line = strtok(NULL, "\n");
     }
     free(data);
@@ -57,7 +87,15 @@ void nm_state_save(NMState *st) {
         HMEntry *e = st->files->buckets[i];
         while (e) {
             FileMeta *fm = (FileMeta*)e->value;
-            fprintf(f, "%s\t%s\t%s\t%u\n", fm->name, fm->owner, fm->ss_host ? fm->ss_host : "", fm->ss_port);
+            // Build ACL list excluding owner (owner is implicitly RW)
+            char aclbuf[4096]; aclbuf[0] = '\0';
+            for (Access *a = fm->acl; a; a = a->next) {
+                if (strcmp(a->user, fm->owner) == 0) continue;
+                char entry[512]; snprintf(entry, sizeof(entry), "%s:%s", a->user, a->can_write ? "RW" : "R");
+                if (aclbuf[0] != '\0') strncat(aclbuf, ",", sizeof(aclbuf)-strlen(aclbuf)-1);
+                strncat(aclbuf, entry, sizeof(aclbuf)-strlen(aclbuf)-1);
+            }
+            fprintf(f, "%s\t%s\t%s\t%u\t%s\n", fm->name, fm->owner, fm->ss_host ? fm->ss_host : "", fm->ss_port, aclbuf);
             e = e->next;
         }
     }
@@ -70,6 +108,7 @@ void nm_state_free(NMState *st) {
     hm_free(st->users, NULL);
     StorageServer *p = st->ss_list;
     while (p) { StorageServer *n = p->next; free(p->host); free(p); p = n; }
+    pthread_mutex_destroy(&st->files_mutex);
     free(st);
 }
 

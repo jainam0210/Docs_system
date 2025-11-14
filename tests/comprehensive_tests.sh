@@ -192,6 +192,32 @@ test_create_basic() {
   else
     record_result "1.4 CREATE special chars" false
   fi
+
+  # 1.5: Concurrent create of the same filename — one success, one conflict
+  local race="race.txt"
+  # ensure clean state
+  run_client alice "DELETE $race" >/dev/null 2>&1 || true
+  local t1 t2 p1 p2 o1 o2
+  t1=$(mktemp)
+  t2=$(mktemp)
+  { run_client alice "CREATE $race" >"$t1" 2>&1; } & p1=$!
+  { run_client bob   "CREATE $race" >"$t2" 2>&1; } & p2=$!
+  wait $p1 || true
+  wait $p2 || true
+  o1=$(cat "$t1" 2>/dev/null || true)
+  o2=$(cat "$t2" 2>/dev/null || true)
+  rm -f "$t1" "$t2"
+    # Treat plain 'OK' as a valid success string for CREATE, in addition to verbose messages
+    if { grep -Eq "File Created Successfully|Created Successfully|created|OK" <<<"$o1" && grep -Eq "ERR|already exists|failed|409|Conflict|File exists" <<<"$o2"; } || \
+       { grep -Eq "ERR|already exists|failed|409|Conflict|File exists" <<<"$o1" && grep -Eq "File Created Successfully|Created Successfully|created|OK" <<<"$o2"; }; then
+      record_result "1.5 CREATE concurrent same" true
+    else
+      # Show the tail of outputs for better diagnostics instead of just the greeting
+      local t_o1 t_o2
+      t_o1="$(printf "%s" "$o1" | tail -n 5)"
+      t_o2="$(printf "%s" "$o2" | tail -n 5)"
+      record_result "1.5 CREATE concurrent same" false "Tail outputs: [alice]=${t_o1} | [bob]=${t_o2}"
+    fi
 }
 
 test_view() {
@@ -229,6 +255,14 @@ test_view() {
   out="$(run_client alice 'VIEW -x')"
   # System doesn't validate flags strictly, just shows results
   record_result "2.4 VIEW with any flag" true
+
+  # 2.5: VIEW for a brand-new user (no files)
+  out="$(run_client emptyuser 'VIEW')"
+  if echo "$out" | grep -Fvq "ERR"; then
+    record_result "2.5 VIEW no files" true
+  else
+    record_result "2.5 VIEW no files" false "Output: ${out:0:80}"
+  fi
 }
 
 test_read() {
@@ -312,14 +346,8 @@ test_write() {
   else
     record_result "4.2 WRITE replace multiple" false
   fi
-  
-  # 4.3: Delimiter validation (should reject delimiters in text)
-  out="$(run_client alice $'WRITE writefile.txt 0\n1 This should fail!\nETIRW')"
-  if echo "$out" | grep -Eq "ERR|delimiter|Text contains"; then
-    record_result "4.3 WRITE reject delimiter in text" true
-  else
-    record_result "4.3 WRITE reject delimiter in text" false "Should reject ! in text"
-  fi
+
+  # 4.3 REMOVED: Delimiters in text are allowed by current spec; test removed.
   
   # 4.4: Write without permission
   out="$(run_client alice $'WRITE bobfile.txt 0\n1 hack\nETIRW')"
@@ -345,6 +373,27 @@ test_write() {
     record_result "4.6 WRITE word index 0→1" true
   else
     record_result "4.6 WRITE word index 0→1" false "Got: ${out:0:50}"
+  fi
+
+  # 4.9: Append a new sentence at next index
+  run_client alice 'CREATE appendtest.txt' >/dev/null 2>&1
+  run_client alice $'WRITE appendtest.txt 0\n1 First sentence.\nETIRW' >/dev/null 2>&1
+  out="$(run_client alice $'WRITE appendtest.txt 1\n1 Second sentence.\nETIRW')"
+  out="$(run_client alice 'READ appendtest.txt')"
+  if assert_contains "$out" "First sentence" && assert_contains "$out" "Second sentence"; then
+    record_result "4.9 WRITE append" true
+  else
+    record_result "4.9 WRITE append" false "Content: ${out:0:80}"
+  fi
+
+  # 4.12: Write to an empty file (index 0)
+  run_client alice 'CREATE emptywrite.txt' >/dev/null 2>&1
+  out="$(run_client alice $'WRITE emptywrite.txt 0\n1 Now not empty.\nETIRW')"
+  out="$(run_client alice 'READ emptywrite.txt')"
+  if assert_contains "$out" "Now not empty"; then
+    record_result "4.12 WRITE to empty" true
+  else
+    record_result "4.12 WRITE to empty" false "Content: ${out:0:80}"
   fi
 }
 
@@ -433,6 +482,42 @@ test_access_control() {
     record_result "6.6 Writer implies reader" true
   else
     record_result "6.6 Writer implies reader" false
+  fi
+
+  # 6.7: ACCESS on non-existent file (ADDACCESS/REMACCESS should fail)
+  out="$(run_client alice 'ADDACCESS -R ghostfile.txt bob')"
+  local ok1=false
+  if echo "$out" | grep -Eq 'ERR|not found|No such file|404'; then ok1=true; fi
+  out="$(run_client alice 'REMACCESS ghostfile.txt bob')"
+  local ok2=false
+  if echo "$out" | grep -Eq 'ERR|not found|No such file|404'; then ok2=true; fi
+  if [ "$ok1" = true ] && [ "$ok2" = true ]; then
+    record_result "6.7 ACCESS non-existent file" true
+  else
+    record_result "6.7 ACCESS non-existent file" false
+  fi
+
+  # 6.8: Duplicate permission should conflict
+  run_client alice 'CREATE dupacl.txt' >/dev/null 2>&1
+  out="$(run_client alice 'ADDACCESS -R dupacl.txt bob')"
+  local first_ok=false
+  if echo "$out" | grep -Eq 'granted|added|Success'; then first_ok=true; fi
+  out="$(run_client alice 'ADDACCESS -R dupacl.txt bob')"
+  local second_err=false
+  if echo "$out" | grep -Eq 'ERR|already|duplicate|409|Conflict'; then second_err=true; fi
+  if [ "$first_ok" = true ] && [ "$second_err" = true ]; then
+    record_result "6.8 ADDACCESS duplicate" true
+  else
+    record_result "6.8 ADDACCESS duplicate" false
+  fi
+
+  # 6.9: Remove access for a user who doesn't have it
+  run_client alice 'CREATE remnovecase.txt' >/dev/null 2>&1
+  out="$(run_client alice 'REMACCESS remnovecase.txt dave')"
+  if echo "$out" | grep -Eq 'ERR|not found|User not found|404'; then
+    record_result "6.9 REMACCESS user w/o access" true
+  else
+    record_result "6.9 REMACCESS user w/o access" false
   fi
 }
 

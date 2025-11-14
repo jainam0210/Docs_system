@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <time.h>
+#include <pthread.h>
 #include "../common/hashmap.h"
 
 typedef struct Access {
@@ -39,6 +40,7 @@ typedef struct NMState {
     StorageServer *ss_list;
     int next_ss_id;
     char data_dir[512];
+    pthread_mutex_t files_mutex; // protects files hashmap for atomic create/delete
 } NMState;
 
 NMState *nm_state_load(const char *data_dir);

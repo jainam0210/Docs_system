@@ -133,9 +133,15 @@ static void handle_client(int fd) {
         } else if (strcmp(tokens[0], "VIEW") == 0) {
             int all = 0, detailed = 0;
             for (int i = 1; i < tc; ++i) {
-                if (strcmp(tokens[i], "-a") == 0) all = 1;
-                else if (strcmp(tokens[i], "-l") == 0) detailed = 1;
-                else if (strcmp(tokens[i], "-al") == 0) { all = 1; detailed = 1; }
+                if (strcmp(tokens[i], "-a") == 0) { all = 1; continue; }
+                if (strcmp(tokens[i], "-l") == 0) { detailed = 1; continue; }
+                if (tokens[i][0] == '-') {
+                    // Accept combined flags in any order, e.g., -al or -la
+                    for (const char *p = tokens[i] + 1; *p; ++p) {
+                        if (*p == 'a') all = 1;
+                        else if (*p == 'l') detailed = 1;
+                    }
+                }
             }
             nm_info("VIEW by %s flags: -a=%d -l=%d", username, all, detailed);
             proto_send_ok(fd);
@@ -163,20 +169,19 @@ static void handle_client(int fd) {
             su_send_line(fd, ".");
         } else if (strcmp(tokens[0], "CREATE") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
-            // Atomic create: hold mutex for existence check and creation pipeline
-            pthread_mutex_lock(&G_ST->files_mutex);
-            if (nm_get_file(G_ST, tokens[1])) { pthread_mutex_unlock(&G_ST->files_mutex); proto_send_err(fd, ERR_CONFLICT, "File exists"); continue; }
+            if (strlen(tokens[1]) > 255) { proto_send_err(fd, ERR_BAD_REQUEST, "Filename too long"); continue; }
+            pthread_mutex_lock(&G_ST->state_mutex);
+            if (nm_get_file(G_ST, tokens[1])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "File exists"); continue; }
             StorageServer *ss = nm_pick_ss(G_ST);
-            if (!ss) { pthread_mutex_unlock(&G_ST->files_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
+            if (!ss) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "CREATE %s %s", tokens[1], username);
             int rc = ss_send_simple(ss->host, ss->port, req, NULL);
             if (rc == 0) {
-                // Re-check not strictly needed since we hold the lock
                 nm_create_file(G_ST, tokens[1], username, ss->host, ss->port);
-                pthread_mutex_unlock(&G_ST->files_mutex);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "File Created Successfully!");
             } else {
-                pthread_mutex_unlock(&G_ST->files_mutex);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_err(fd, ERR_INTERNAL, "SS error");
             }
         } else if (strcmp(tokens[0], "READ") == 0) {
@@ -188,8 +193,10 @@ static void handle_client(int fd) {
             char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
             if (rc == 0) {
                 nm_info("READ %s by %s -> %zu bytes", fm->name, username, text ? strlen(text) : 0UL);
+                pthread_mutex_lock(&G_ST->state_mutex);
                 update_stats_from_text(fm, text, username);
                 nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, text);
                 free(text);
             } else {
@@ -204,7 +211,9 @@ static void handle_client(int fd) {
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "DELETE %s", fm->name);
             char *errtxt = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &errtxt);
             if (rc == 0) {
+                pthread_mutex_lock(&G_ST->state_mutex);
                 nm_delete_file(G_ST, fm->name);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "File deleted successfully!");
             } else {
                 // If SS returned an error, forward a meaningful message
@@ -252,19 +261,20 @@ static void handle_client(int fd) {
                 proto_send_err(fd, ERR_NOT_FOUND, "Invalid user or user does not exist");
                 continue;
             }
-            // Check existing access
+            pthread_mutex_lock(&G_ST->state_mutex);
             bool has_read = nm_user_has_read(fm, tokens[3]);
             bool has_write = nm_user_has_write(fm, tokens[3]);
             if (write) {
-                if (has_write) { proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
-                // Upgrade read->write or grant fresh write
+                if (has_write) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
                 nm_acl_grant(fm, tokens[3], true);
                 nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, has_read ? "Access upgraded to write" : "Access granted successfully!");
-            } else { // read only
-                if (has_read) { proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
+            } else {
+                if (has_read) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
                 nm_acl_grant(fm, tokens[3], false);
                 nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "Access granted successfully!");
             }
         } else if (strcmp(tokens[0], "REMACCESS") == 0) {
@@ -273,16 +283,17 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
             if (strcmp(fm->owner, tokens[2]) == 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner cannot remove their own access."); continue; }
-            // Verify user actually has access (non-owner)
-            if (!nm_user_has_read(fm, tokens[2])) { proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
+            pthread_mutex_lock(&G_ST->state_mutex);
+            if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
             nm_acl_revoke(fm, tokens[2]);
             nm_state_save(G_ST);
+            pthread_mutex_unlock(&G_ST->state_mutex);
             proto_send_text_block(fd, "Access removed successfully!");
         } else if (strcmp(tokens[0], "WRITE") == 0) {
             if (tc < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: WRITE <file> <sentence_index>"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
-            if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "User does not have WRITE access to this file"); continue; }
+            if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "WRITE %s %s %s", fm->name, tokens[2], username);
             int fdss = su_connect(fm->ss_host, fm->ss_port);
             if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
@@ -291,17 +302,9 @@ static void handle_client(int fd) {
             char resp[PROTO_MAX_LINE];
             ssize_t r0 = su_recv_line(fdss, resp, sizeof(resp));
             if (r0 <= 0) { su_close(fdss); proto_send_err(fd, ERR_INTERNAL, "SS no response"); continue; }
-            if (strncmp(resp, "ERR", 3) == 0) { // lock or other error
-                const char *msg = resp + 4; // skip leading space+code
-                nm_error("WRITE lock denied for %s by %s: %s", fm->name, username, msg);
-                if (strstr(msg, "Sentence locked") || strstr(msg, "Locked")) {
-                    char emsg[128]; snprintf(emsg, sizeof(emsg), "Sentence %s currently locked", tokens[2]);
-                    proto_send_err(fd, ERR_LOCKED, emsg);
-                } else if (strstr(msg, "Sentence index") || strstr(msg, "range")) {
-                    proto_send_err(fd, ERR_RANGE, msg);
-                } else {
-                    proto_send_err(fd, ERR_CONFLICT, msg);
-                }
+            if (strncmp(resp, "ERR", 3) == 0) { // forward error
+                nm_error("WRITE lock denied for %s by %s: %s", fm->name, username, resp + 4);
+                proto_send_err(fd, ERR_CONFLICT, resp + 4);
                 su_close(fdss);
                 continue;
             }
@@ -322,7 +325,7 @@ static void handle_client(int fd) {
                         // Pull fresh content to update stats and last access
                         char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
                         char *txt2 = NULL; int rc2 = ss_send_simple(fm->ss_host, fm->ss_port, req2, &txt2);
-                        if (rc2 == 0 && txt2) { update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); free(txt2); }
+                        if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
                         proto_send_text_block(fd, "Write successful");
                     }
                     else if (r > 0 && strncmp(resp2, "ERR", 3) == 0) { nm_error("WRITE commit %s by %s: %s", fm->name, username, resp2 + 4); proto_send_err(fd, ERR_RANGE, resp2 + 4); }
@@ -357,9 +360,11 @@ static void handle_client(int fd) {
             }
             su_close(fdss);
             // Count this as access
+            pthread_mutex_lock(&G_ST->state_mutex);
             fm->last_access = time(NULL);
             free(fm->last_accessor); fm->last_accessor = strdup(username);
             nm_state_save(G_ST);
+            pthread_mutex_unlock(&G_ST->state_mutex);
         } else if (strcmp(tokens[0], "EXEC") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -368,6 +373,7 @@ static void handle_client(int fd) {
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
             char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
             if (rc != 0) { proto_send_err(fd, ERR_INTERNAL, "SS error"); continue; }
+            if (!text) text = strdup("");
             int exit_code = 0; char *out = exec_capture_bash(text, &exit_code);
             free(text);
             if (!out) { proto_send_err(fd, ERR_INTERNAL, "Exec failed"); continue; }
@@ -440,7 +446,7 @@ static void *conn_thread(void *arg) {
             }
             if (!*username) { proto_send_err(fd, ERR_UNAUTHORIZED, "Register first"); continue; }
 
-            // Full command handling (mirrors logic in handle_client)
+            // Duplicate of core client handler, simplified to avoid extra refactor
             if (strcmp(tokens[0], "LIST") == 0) {
                 proto_send_ok(fd);
                 for (size_t i = 0; i < G_ST->users->nbuckets; ++i) {
@@ -451,9 +457,14 @@ static void *conn_thread(void *arg) {
             } else if (strcmp(tokens[0], "VIEW") == 0) {
                 int all = 0, detailed = 0;
                 for (int i = 1; i < tc2; ++i) {
-                    if (strcmp(tokens[i], "-a") == 0) all = 1;
-                    else if (strcmp(tokens[i], "-l") == 0) detailed = 1;
-                    else if (strcmp(tokens[i], "-al") == 0) { all = 1; detailed = 1; }
+                    if (strcmp(tokens[i], "-a") == 0) { all = 1; continue; }
+                    if (strcmp(tokens[i], "-l") == 0) { detailed = 1; continue; }
+                    if (tokens[i][0] == '-') {
+                        for (const char *p = tokens[i] + 1; *p; ++p) {
+                            if (*p == 'a') all = 1;
+                            else if (*p == 'l') detailed = 1;
+                        }
+                    }
                 }
                 proto_send_ok(fd);
                 if (detailed) {
@@ -480,17 +491,15 @@ static void *conn_thread(void *arg) {
                 su_send_line(fd, ".");
             } else if (strcmp(tokens[0], "CREATE") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
-                pthread_mutex_lock(&G_ST->files_mutex);
-                if (nm_get_file(G_ST, tokens[1])) { pthread_mutex_unlock(&G_ST->files_mutex); proto_send_err(fd, ERR_CONFLICT, "File exists"); continue; }
+                if (strlen(tokens[1]) > 255) { proto_send_err(fd, ERR_BAD_REQUEST, "Filename too long"); continue; }
+                pthread_mutex_lock(&G_ST->state_mutex);
+                if (nm_get_file(G_ST, tokens[1])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "File exists"); continue; }
                 StorageServer *ss = nm_pick_ss(G_ST);
-                if (!ss) { pthread_mutex_unlock(&G_ST->files_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
+                if (!ss) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "CREATE %s %s", tokens[1], username);
                 int rc = ss_send_simple(ss->host, ss->port, req, NULL);
-                if (rc == 0) {
-                    nm_create_file(G_ST, tokens[1], username, ss->host, ss->port);
-                    pthread_mutex_unlock(&G_ST->files_mutex);
-                    proto_send_text_block(fd, "File Created Successfully!");
-                } else { pthread_mutex_unlock(&G_ST->files_mutex); proto_send_err(fd, ERR_INTERNAL, "SS error"); }
+                if (rc == 0) { nm_create_file(G_ST, tokens[1], username, ss->host, ss->port); pthread_mutex_unlock(&G_ST->state_mutex); proto_send_text_block(fd, "File Created Successfully!"); }
+                else { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "SS error"); }
             } else if (strcmp(tokens[0], "READ") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -499,8 +508,10 @@ static void *conn_thread(void *arg) {
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
                 char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
                 if (rc == 0) {
+                    pthread_mutex_lock(&G_ST->state_mutex);
                     update_stats_from_text(fm, text, username);
                     nm_state_save(G_ST);
+                    pthread_mutex_unlock(&G_ST->state_mutex);
                     proto_send_text_block(fd, text);
                     free(text);
                 } else proto_send_err(fd, ERR_INTERNAL, "SS error");
@@ -512,7 +523,9 @@ static void *conn_thread(void *arg) {
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "DELETE %s", fm->name);
                 char *errtxt = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &errtxt);
                 if (rc == 0) {
+                    pthread_mutex_lock(&G_ST->state_mutex);
                     nm_delete_file(G_ST, fm->name);
+                    pthread_mutex_unlock(&G_ST->state_mutex);
                     proto_send_text_block(fd, "File deleted successfully!");
                 } else {
                     if (errtxt && strncmp(errtxt, "ERR", 3) == 0) {
@@ -549,18 +562,25 @@ static void *conn_thread(void *arg) {
                 FileMeta *fm = nm_get_file(G_ST, tokens[2]);
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
-                if (!nm_user_exists(G_ST, tokens[3])) { proto_send_err(fd, ERR_NOT_FOUND, "Invalid user or user does not exist"); continue; }
+                // Validate that target user exists
+                if (!nm_user_exists(G_ST, tokens[3])) {
+                    proto_send_err(fd, ERR_NOT_FOUND, "Invalid user or user does not exist");
+                    continue;
+                }
+                pthread_mutex_lock(&G_ST->state_mutex);
                 bool has_read = nm_user_has_read(fm, tokens[3]);
                 bool has_write = nm_user_has_write(fm, tokens[3]);
                 if (write) {
-                    if (has_write) { proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
+                    if (has_write) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
                     nm_acl_grant(fm, tokens[3], true);
                     nm_state_save(G_ST);
+                    pthread_mutex_unlock(&G_ST->state_mutex);
                     proto_send_text_block(fd, has_read ? "Access upgraded to write" : "Access granted successfully!");
                 } else {
-                    if (has_read) { proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
+                    if (has_read) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_CONFLICT, "User already has this access"); continue; }
                     nm_acl_grant(fm, tokens[3], false);
                     nm_state_save(G_ST);
+                    pthread_mutex_unlock(&G_ST->state_mutex);
                     proto_send_text_block(fd, "Access granted successfully!");
                 }
             } else if (strcmp(tokens[0], "REMACCESS") == 0) {
@@ -569,15 +589,17 @@ static void *conn_thread(void *arg) {
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
                 if (strcmp(fm->owner, tokens[2]) == 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner cannot remove their own access."); continue; }
-                if (!nm_user_has_read(fm, tokens[2])) { proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
+                pthread_mutex_lock(&G_ST->state_mutex);
+                if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
                 nm_acl_revoke(fm, tokens[2]);
                 nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "Access removed successfully!");
             } else if (strcmp(tokens[0], "WRITE") == 0) {
                 if (tc2 < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: WRITE <file> <sentence_index>"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
-                if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "User does not have WRITE access to this file"); continue; }
+                if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "WRITE %s %s %s", fm->name, tokens[2], username);
                 int fdss = su_connect(fm->ss_host, fm->ss_port);
                 if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
@@ -585,19 +607,7 @@ static void *conn_thread(void *arg) {
                 char resp0[PROTO_MAX_LINE];
                 ssize_t r00 = su_recv_line(fdss, resp0, sizeof(resp0));
                 if (r00 <= 0) { su_close(fdss); proto_send_err(fd, ERR_INTERNAL, "SS no response"); continue; }
-                if (strncmp(resp0, "ERR", 3) == 0) {
-                    const char *msg = resp0 + 4;
-                    if (strstr(msg, "Sentence locked") || strstr(msg, "Locked")) {
-                        char emsg[128]; snprintf(emsg, sizeof(emsg), "Sentence %s currently locked", tokens[2]);
-                        proto_send_err(fd, ERR_LOCKED, emsg);
-                    } else if (strstr(msg, "Sentence index") || strstr(msg, "range")) {
-                        proto_send_err(fd, ERR_RANGE, msg);
-                    } else {
-                        proto_send_err(fd, ERR_CONFLICT, msg);
-                    }
-                    su_close(fdss);
-                    continue;
-                }
+                if (strncmp(resp0, "ERR", 3) == 0) { proto_send_err(fd, ERR_CONFLICT, resp0 + 4); su_close(fdss); continue; }
                 proto_send_ok(fd);
                 while (1) {
                     ssize_t m = su_recv_line(fd, line, sizeof(line));
@@ -611,7 +621,7 @@ static void *conn_thread(void *arg) {
                             // Update stats with fresh content
                             char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
                             char *txt2 = NULL; int rc2 = ss_send_simple(fm->ss_host, fm->ss_port, req2, &txt2);
-                            if (rc2 == 0 && txt2) { update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); free(txt2); }
+                            if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
                             proto_send_text_block(fd, "Write successful");
                         }
                         else if (r > 0 && strncmp(resp2, "ERR", 3) == 0) proto_send_err(fd, ERR_RANGE, resp2 + 4);
@@ -644,9 +654,11 @@ static void *conn_thread(void *arg) {
                     if (strcmp(line, ".") == 0) break;
                 }
                 su_close(fdss);
+                pthread_mutex_lock(&G_ST->state_mutex);
                 fm->last_access = time(NULL);
                 free(fm->last_accessor); fm->last_accessor = strdup(username);
                 nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
             } else if (strcmp(tokens[0], "EXEC") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -655,6 +667,7 @@ static void *conn_thread(void *arg) {
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
                 char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
                 if (rc != 0) { proto_send_err(fd, ERR_INTERNAL, "SS error"); continue; }
+                if (!text) text = strdup("");
                 int exit_code = 0; char *out = exec_capture_bash(text, &exit_code);
                 free(text);
                 if (!out) { proto_send_err(fd, ERR_INTERNAL, "Exec failed"); continue; }

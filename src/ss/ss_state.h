@@ -11,6 +11,7 @@
 typedef struct SentenceLock {
     int sentence_idx;
     char user[128];
+    int owner_fd;               // The socket fd that owns this lock (for auto-release)
     struct SentenceLock *next;
 } SentenceLock;
 

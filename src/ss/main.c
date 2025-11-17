@@ -14,6 +14,7 @@
 #include "../common/file_utils.h"
 #include "ss_state.h"
 #include "sentence.h"
+#include "../common/hashmap.h"
 #include <ctype.h>
 
 #define BACKLOG 64
@@ -39,7 +40,7 @@ static bool is_sentence_locked(FileRec *fr, int sentence_idx, const char *user) 
     return false;  // Not locked
 }
 
-static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user) {
+static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user, int owner_fd) {
     pthread_mutex_lock(&G_LOCK_MUTEX);
     // Check if already locked by someone else
     for (SentenceLock *lock = fr->locks; lock; lock = lock->next) {
@@ -52,6 +53,7 @@ static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user) {
     SentenceLock *new_lock = (SentenceLock*)malloc(sizeof(SentenceLock));
     new_lock->sentence_idx = sentence_idx;
     snprintf(new_lock->user, sizeof(new_lock->user), "%s", user);
+    new_lock->owner_fd = owner_fd;
     new_lock->next = fr->locks;
     fr->locks = new_lock;
     pthread_mutex_unlock(&G_LOCK_MUTEX);
@@ -75,6 +77,31 @@ static void unlock_sentence(FileRec *fr, int sentence_idx, const char *user) {
         }
         prev = curr;
         curr = curr->next;
+    }
+    pthread_mutex_unlock(&G_LOCK_MUTEX);
+}
+
+// Release all locks held by a given connection (fd) across all files.
+static void unlock_all_for_fd(int owner_fd) {
+    pthread_mutex_lock(&G_LOCK_MUTEX);
+    for (size_t i = 0; i < G_ST->files->nbuckets; ++i) {
+        HMEntry *e = G_ST->files->buckets[i];
+        while (e) {
+            FileRec *fr = (FileRec*)e->value;
+            SentenceLock *prev = NULL;
+            SentenceLock *cur = fr->locks;
+            while (cur) {
+                if (cur->owner_fd == owner_fd) {
+                    SentenceLock *dead = cur;
+                    if (prev) prev->next = cur->next; else fr->locks = cur->next;
+                    cur = (prev) ? prev->next : fr->locks;
+                    free(dead);
+                    continue;
+                }
+                prev = cur; cur = cur->next;
+            }
+            e = e->next;
+        }
     }
     pthread_mutex_unlock(&G_LOCK_MUTEX);
 }
@@ -212,22 +239,13 @@ static void *client_thread(void *arg) {
             }
             
             // Lock this specific sentence
-            if (!lock_sentence(fr, sidx, user)) {
+            if (!lock_sentence(fr, sidx, user, fd)) {
                 free(content);
                 proto_send_err(fd, ERR_LOCKED, "Failed to acquire lock");
                 continue;
             }
             
             log_info("WRITE lock %s sidx=%d by %s", fname, sidx, user);
-            
-            // Create undo flashcard: save current state BEFORE this write session
-            // Each WRITE session gets its own flashcard, allowing per-session undo
-            size_t backup_len;
-            char *backup_content = fu_read_all(fr->path, &backup_len);
-            if (!backup_content) backup_content = strdup("");
-            push_undo_flashcard(fr, backup_content, user);
-            free(backup_content);
-            log_info("UNDO flashcard created for %s by %s", fname, user);
             
             // ack lock acceptance
             su_send_line(fd, "OK");
@@ -241,6 +259,11 @@ static void *client_thread(void *arg) {
                 if (m <= 0) {
                     // client/NM disconnected mid-write; unlock and discard changes
                     unlock_sentence(fr, sidx, user);
+                    // cleanup any buffered edits
+                    if (edits) {
+                        for (int i=0;i<cnt;i++) free(edits[i].text);
+                        free(edits);
+                    }
                     free(content);
                     // do not send response, connection is gone
                     break;
@@ -336,6 +359,9 @@ static void *client_thread(void *arg) {
                     // If yes, we need to inform the NM to re-index the file
                     int has_delimiter = (strpbrk(content, ".!?") != NULL);
                     
+                    // Before saving, push undo flashcard of CURRENT content (pre-commit)
+                    push_undo_flashcard(fr, content, user);
+
                     // save and unlock
                     size_t clen = strlen(content);
                     fu_write_all(fr->path, content, clen);
@@ -413,6 +439,8 @@ static void *client_thread(void *arg) {
         }
     }
     su_close(fd);
+    // Auto-release any remaining locks owned by this connection
+    unlock_all_for_fd(fd);
     free(ci);
     return NULL;
 }

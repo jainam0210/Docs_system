@@ -94,6 +94,44 @@ static int ss_send_simple(const char *host, uint16_t port, const char *line, cha
     return -1;
 }
 
+// Helper functions for multiple storage servers
+static int ss_send_to_all(FileMeta *fm, const char *request, char **out_text) {
+    if (!fm || !fm->storage_servers) return -1;
+    
+    int success_count = 0;
+    StorageServerRef *ssr = fm->storage_servers;
+    
+    while (ssr) {
+        char *response = NULL;
+        int rc = ss_send_simple(ssr->host, ssr->port, request, out_text ? &response : NULL);
+        if (rc == 0) {
+            success_count++;
+            if (out_text && !*out_text && response) {
+                *out_text = response; // Use first successful response
+            } else if (response) {
+                free(response);
+            }
+        }
+        ssr = ssr->next;
+    }
+    
+    return (success_count > 0) ? 0 : -1;
+}
+
+static StorageServerRef *get_available_server(FileMeta *fm) {
+    // Try to find a working server from the file's storage servers
+    StorageServerRef *ssr = fm->storage_servers;
+    while (ssr) {
+        // Simple availability check - try to connect
+        int test_fd = su_connect(ssr->host, ssr->port);
+        if (test_fd >= 0) {
+            su_close(test_fd);
+            return ssr;
+        }
+        ssr = ssr->next;
+    }
+    return fm->storage_servers; // Fallback to first server
+}
 static void send_text_lines(int fd, const char *text) {
     // text may be NULL
     proto_send_text_block(fd, text ? text : "");
@@ -175,14 +213,32 @@ static void handle_client(int fd) {
             StorageServer *ss = nm_pick_ss(G_ST);
             if (!ss) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "CREATE %s %s", tokens[1], username);
-            int rc = ss_send_simple(ss->host, ss->port, req, NULL);
-            if (rc == 0) {
-                nm_create_file(G_ST, tokens[1], username, ss->host, ss->port);
+            
+            // Create file metadata with multiple storage servers
+            FileMeta *fm = nm_create_file(G_ST, tokens[1], username);
+            if (!fm || !fm->storage_servers) {
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                proto_send_err(fd, ERR_INTERNAL, "No storage servers available");
+                continue;
+            }
+            
+            // Send CREATE request to all selected storage servers
+            int success_count = 0;
+            StorageServerRef *ssr = fm->storage_servers;
+            while (ssr) {
+                int rc = ss_send_simple(ssr->host, ssr->port, req, NULL);
+                if (rc == 0) success_count++;
+                ssr = ssr->next;
+            }
+            
+            if (success_count > 0) {
                 pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "File Created Successfully!");
             } else {
+                // Cleanup - remove from NM state if creation failed on all servers
+                nm_delete_file(G_ST, tokens[1]);
                 pthread_mutex_unlock(&G_ST->state_mutex);
-                proto_send_err(fd, ERR_INTERNAL, "SS error");
+                proto_send_err(fd, ERR_INTERNAL, "Failed to create file on storage servers");
             }
         } else if (strcmp(tokens[0], "READ") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
@@ -190,7 +246,8 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
-            char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
+            char *text = NULL;
+            int rc = ss_send_to_all(fm, req, &text);
             if (rc == 0) {
                 nm_info("READ %s by %s -> %zu bytes", fm->name, username, text ? strlen(text) : 0UL);
                 pthread_mutex_lock(&G_ST->state_mutex);
@@ -209,30 +266,26 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "DELETE %s", fm->name);
-            char *errtxt = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &errtxt);
-            if (rc == 0) {
+            
+            // Try to delete from all storage servers
+            int success_count = 0;
+            StorageServerRef *ssr = fm->storage_servers;
+            while (ssr) {
+                char *errtxt = NULL;
+                int rc = ss_send_simple(ssr->host, ssr->port, req, &errtxt);
+                if (rc == 0) success_count++;
+                if (errtxt) free(errtxt);
+                ssr = ssr->next;
+            }
+            
+            if (success_count > 0) {
                 pthread_mutex_lock(&G_ST->state_mutex);
                 nm_delete_file(G_ST, fm->name);
                 pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "File deleted successfully!");
             } else {
-                // If SS returned an error, forward a meaningful message
-                if (errtxt && strncmp(errtxt, "ERR", 3) == 0) {
-                    const char *msg = strstr(errtxt, " ");
-                    msg = msg ? strstr(msg+1, " ") : NULL; // skip code
-                    if (msg && *msg) {
-                        msg++; // move past space
-                        if (strstr(msg, "Locked")) proto_send_err(fd, ERR_LOCKED, msg);
-                        else if (strstr(msg, "No file")) proto_send_err(fd, ERR_NOT_FOUND, msg);
-                        else proto_send_err(fd, ERR_INTERNAL, msg);
-                    } else {
-                        proto_send_err(fd, ERR_INTERNAL, "SS error");
-                    }
-                } else {
-                    proto_send_err(fd, ERR_INTERNAL, "SS error");
-                }
+                proto_send_err(fd, ERR_INTERNAL, "Failed to delete file from storage servers");
             }
-            free(errtxt);
         } else if (strcmp(tokens[0], "INFO") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -295,7 +348,11 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "WRITE %s %s %s", fm->name, tokens[2], username);
-            int fdss = su_connect(fm->ss_host, fm->ss_port);
+            
+            StorageServerRef *available_server = get_available_server(fm);
+            if (!available_server) { proto_send_err(fd, ERR_INTERNAL, "No storage servers available"); continue; }
+            
+            int fdss = su_connect(available_server->host, available_server->port);
             if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
             if (su_send_line(fdss, req) < 0) { su_close(fdss); proto_send_err(fd, ERR_INTERNAL, "SS send"); continue; }
             // Wait for SS to accept or reject the lock
@@ -324,7 +381,8 @@ static void handle_client(int fd) {
                         nm_info("WRITE commit %s by %s: OK", fm->name, username);
                         // Pull fresh content to update stats and last access
                         char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
-                        char *txt2 = NULL; int rc2 = ss_send_simple(fm->ss_host, fm->ss_port, req2, &txt2);
+                        char *txt2 = NULL;
+                        int rc2 = ss_send_to_all(fm, req2, &txt2);
                         if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
                         proto_send_text_block(fd, "Write successful");
                     }
@@ -339,14 +397,18 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "UNDO %s", fm->name);
-            int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, NULL);
+            int rc = ss_send_to_all(fm, req, NULL);
             if (rc == 0) proto_send_text_block(fd, "Undo Successful!"); else proto_send_err(fd, ERR_INTERNAL, "Undo failed");
         } else if (strcmp(tokens[0], "STREAM") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
-            int fdss = su_connect(fm->ss_host, fm->ss_port);
+            
+            StorageServerRef *available_server = get_available_server(fm);
+            if (!available_server) { proto_send_err(fd, ERR_INTERNAL, "No storage servers available"); continue; }
+            
+            int fdss = su_connect(available_server->host, available_server->port);
             if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "STREAM %s", fm->name);
             su_send_line(fdss, req);
@@ -371,7 +433,8 @@ static void handle_client(int fd) {
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
-            char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
+            char *text = NULL;
+            int rc = ss_send_to_all(fm, req, &text);
             if (rc != 0) { proto_send_err(fd, ERR_INTERNAL, "SS error"); continue; }
             if (!text) text = strdup("");
             int exit_code = 0; char *out = exec_capture_bash(text, &exit_code);
@@ -497,16 +560,33 @@ static void *conn_thread(void *arg) {
                 StorageServer *ss = nm_pick_ss(G_ST);
                 if (!ss) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "CREATE %s %s", tokens[1], username);
-                int rc = ss_send_simple(ss->host, ss->port, req, NULL);
-                if (rc == 0) { nm_create_file(G_ST, tokens[1], username, ss->host, ss->port); pthread_mutex_unlock(&G_ST->state_mutex); proto_send_text_block(fd, "File Created Successfully!"); }
-                else { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "SS error"); }
+                
+                // Create file metadata with multiple storage servers
+                FileMeta *fm = nm_create_file(G_ST, tokens[1], username);
+                if (!fm || !fm->storage_servers) {
+                    pthread_mutex_unlock(&G_ST->state_mutex);
+                    proto_send_err(fd, ERR_INTERNAL, "No storage servers available");
+                    continue;
+                }
+                
+                // Send CREATE request to all selected storage servers
+                int success_count = 0;
+                StorageServerRef *ssr = fm->storage_servers;
+                while (ssr) {
+                    int rc = ss_send_simple(ssr->host, ssr->port, req, NULL);
+                    if (rc == 0) success_count++;
+                    ssr = ssr->next;
+                }
+                
+                if (success_count > 0) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_text_block(fd, "File Created Successfully!"); }
+                else { nm_delete_file(G_ST, tokens[1]); pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_INTERNAL, "Failed to create file"); }
             } else if (strcmp(tokens[0], "READ") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
-                char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
+                char *text = NULL; int rc = ss_send_to_all(fm, req, &text);
                 if (rc == 0) {
                     pthread_mutex_lock(&G_ST->state_mutex);
                     update_stats_from_text(fm, text, username);
@@ -521,7 +601,7 @@ static void *conn_thread(void *arg) {
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "DELETE %s", fm->name);
-                char *errtxt = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &errtxt);
+                char *errtxt = NULL; int rc = ss_send_to_all(fm, req, &errtxt);
                 if (rc == 0) {
                     pthread_mutex_lock(&G_ST->state_mutex);
                     nm_delete_file(G_ST, fm->name);
@@ -601,7 +681,11 @@ static void *conn_thread(void *arg) {
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "WRITE %s %s %s", fm->name, tokens[2], username);
-                int fdss = su_connect(fm->ss_host, fm->ss_port);
+                
+                StorageServerRef *server = get_available_server(fm);
+                if (!server) { proto_send_err(fd, ERR_INTERNAL, "No available servers"); continue; }
+                
+                int fdss = su_connect(server->host, server->port);
                 if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
                 if (su_send_line(fdss, req) < 0) { su_close(fdss); proto_send_err(fd, ERR_INTERNAL, "SS send"); continue; }
                 char resp0[PROTO_MAX_LINE];
@@ -620,7 +704,7 @@ static void *conn_thread(void *arg) {
                         if (r > 0 && strncmp(resp2, "OK", 2) == 0) {
                             // Update stats with fresh content
                             char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
-                            char *txt2 = NULL; int rc2 = ss_send_simple(fm->ss_host, fm->ss_port, req2, &txt2);
+                            char *txt2 = NULL; int rc2 = ss_send_to_all(fm, req2, &txt2);
                             if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
                             proto_send_text_block(fd, "Write successful");
                         }
@@ -635,14 +719,18 @@ static void *conn_thread(void *arg) {
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "UNDO %s", fm->name);
-                int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, NULL);
+                int rc = ss_send_to_all(fm, req, NULL);
                 if (rc == 0) proto_send_text_block(fd, "Undo Successful!"); else proto_send_err(fd, ERR_INTERNAL, "Undo failed");
             } else if (strcmp(tokens[0], "STREAM") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
-                int fdss = su_connect(fm->ss_host, fm->ss_port);
+                
+                StorageServerRef *server = get_available_server(fm);
+                if (!server) { proto_send_err(fd, ERR_INTERNAL, "No available servers"); continue; }
+                
+                int fdss = su_connect(server->host, server->port);
                 if (fdss < 0) { proto_send_err(fd, ERR_INTERNAL, "SS connect"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "STREAM %s", fm->name);
                 su_send_line(fdss, req);
@@ -665,7 +753,7 @@ static void *conn_thread(void *arg) {
                 if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
                 if (!nm_user_has_read(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No access"); continue; }
                 char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
-                char *text = NULL; int rc = ss_send_simple(fm->ss_host, fm->ss_port, req, &text);
+                char *text = NULL; int rc = ss_send_to_all(fm, req, &text);
                 if (rc != 0) { proto_send_err(fd, ERR_INTERNAL, "SS error"); continue; }
                 if (!text) text = strdup("");
                 int exit_code = 0; char *out = exec_capture_bash(text, &exit_code);

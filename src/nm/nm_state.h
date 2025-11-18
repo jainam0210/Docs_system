@@ -13,6 +13,13 @@ typedef struct Access {
     struct Access *next;
 } Access;
 
+typedef struct StorageServerRef {
+    char *host;
+    uint16_t port;
+    int id;
+    struct StorageServerRef *next;
+} StorageServerRef;
+
 typedef struct FileMeta {
     char *name;
     char *owner;
@@ -22,8 +29,7 @@ typedef struct FileMeta {
     time_t modified;
     time_t last_access;
     char *last_accessor;
-    char *ss_host;
-    uint16_t ss_port;
+    StorageServerRef *storage_servers; // List of 3 storage servers for this file
     Access *acl;
 } FileMeta;
 
@@ -48,7 +54,9 @@ void nm_state_save(NMState *st);
 void nm_state_free(NMState *st);
 
 FileMeta *nm_get_file(NMState *st, const char *name);
-FileMeta *nm_create_file(NMState *st, const char *name, const char *owner, const char *ss_host, uint16_t ss_port);
+FileMeta *nm_create_file(NMState *st, const char *name, const char *owner);
+StorageServerRef *nm_pick_storage_servers(NMState *st, int count);
+StorageServerRef *nm_get_available_server(FileMeta *fm);
 bool nm_delete_file(NMState *st, const char *name);
 
 bool nm_user_has_read(FileMeta *fm, const char *user);

@@ -6,6 +6,15 @@
 #include <string.h>
 #include <stdio.h>
 
+static void free_storage_server_ref(StorageServerRef *ssr) {
+    while (ssr) {
+        StorageServerRef *next = ssr->next;
+        free(ssr->host);
+        free(ssr);
+        ssr = next;
+    }
+}
+
 static void free_filemeta(void *p) {
     if (!p) return;
     FileMeta *f = (FileMeta*)p;
@@ -14,7 +23,7 @@ static void free_filemeta(void *p) {
     free(f->name);
     free(f->owner);
     if (f->last_accessor) { free(f->last_accessor); f->last_accessor = NULL; }
-    free(f->ss_host);
+    free_storage_server_ref(f->storage_servers);
     free(f);
 }
 
@@ -35,15 +44,33 @@ NMState *nm_state_load(const char *data_dir) {
 
     char *line = strtok(data, "\n");
     while (line) {
-        // name\towner\tss_host\tss_port
-        char name[256], owner[256], host[256]; int port=0;
-        if (sscanf(line, "%255[^\t]\t%255[^\t]\t%255[^\t]\t%d", name, owner, host, &port) == 4) {
+        // name\towner\tservers (where servers is host1:port1,host2:port2,host3:port3)
+        char name[256], owner[256], servers[1024];
+        if (sscanf(line, "%255[^\t]\t%255[^\t]\t%1023[^\t\n]", name, owner, servers) == 3) {
             FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
             fm->name = strdup(name);
             fm->owner = strdup(owner);
-            fm->ss_host = strdup(host);
-            fm->ss_port = (uint16_t)port;
             fm->created = fm->modified = fm->last_access = time(NULL);
+            
+            // Parse storage servers
+            char *server_token = strtok(servers, ",");
+            StorageServerRef *prev_ssr = NULL;
+            while (server_token) {
+                char host[256]; int port;
+                if (sscanf(server_token, "%255[^:]:%d", host, &port) == 2) {
+                    StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                    ssr->host = strdup(host);
+                    ssr->port = (uint16_t)port;
+                    if (!fm->storage_servers) {
+                        fm->storage_servers = ssr;
+                    } else {
+                        prev_ssr->next = ssr;
+                    }
+                    prev_ssr = ssr;
+                }
+                server_token = strtok(NULL, ",");
+            }
+            
             hm_put(st->files, fm->name, fm, NULL);
             // grant owner RW by default
             nm_acl_grant(fm, owner, true);
@@ -61,7 +88,18 @@ void nm_state_save(NMState *st) {
         HMEntry *e = st->files->buckets[i];
         while (e) {
             FileMeta *fm = (FileMeta*)e->value;
-            fprintf(f, "%s\t%s\t%s\t%u\n", fm->name, fm->owner, fm->ss_host ? fm->ss_host : "", fm->ss_port);
+            fprintf(f, "%s\t%s\t", fm->name, fm->owner);
+            
+            // Write storage servers as comma-separated list
+            StorageServerRef *ssr = fm->storage_servers;
+            bool first = true;
+            while (ssr) {
+                if (!first) fprintf(f, ",");
+                fprintf(f, "%s:%u", ssr->host, ssr->port);
+                first = false;
+                ssr = ssr->next;
+            }
+            fprintf(f, "\n");
             e = e->next;
         }
     }
@@ -82,13 +120,15 @@ FileMeta *nm_get_file(NMState *st, const char *name) {
     return (FileMeta*)hm_get(st->files, name);
 }
 
-FileMeta *nm_create_file(NMState *st, const char *name, const char *owner, const char *ss_host, uint16_t ss_port) {
+FileMeta *nm_create_file(NMState *st, const char *name, const char *owner) {
     FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
     fm->name = strdup(name);
     fm->owner = strdup(owner);
-    fm->ss_host = strdup(ss_host);
-    fm->ss_port = ss_port;
     fm->created = fm->modified = fm->last_access = time(NULL);
+    
+    // Pick 3 storage servers for this file
+    fm->storage_servers = nm_pick_storage_servers(st, 3);
+    
     nm_acl_grant(fm, owner, true);
     hm_put(st->files, fm->name, fm, NULL);
     nm_state_save(st);
@@ -163,27 +203,66 @@ void nm_add_ss(NMState *st, const char *host, uint16_t port) {
     st->ss_list = ss;
 }
 
-StorageServer *nm_pick_ss(NMState *st) {
-    // Round-robin load balancing based on number of existing files
-    if (!st->ss_list) return NULL;
+StorageServerRef *nm_pick_storage_servers(NMState *st, int count) {
+    if (!st->ss_list || count <= 0) return NULL;
     
-    // Count total SSs
-    int count = 0;
+    // Count available storage servers
+    int total_servers = 0;
     StorageServer *s = st->ss_list;
-    while (s) { count++; s = s->next; }
-    
-    if (count == 0) return NULL;
-    if (count == 1) return st->ss_list;
-    
-    // Use total file count for round-robin
-    int file_count = st->files->size;
-    
-    // Pick SS using modulo
-    int target_idx = file_count % count;
-    s = st->ss_list;
-    for (int i = 0; i < target_idx; i++) {
+    while (s) {
+        total_servers++;
         s = s->next;
     }
     
-    return s;
+    if (total_servers == 0) return NULL;
+    
+    // Pick up to 'count' servers (or all available if less than count)
+    int servers_to_pick = (count < total_servers) ? count : total_servers;
+    
+    // Create array of available servers for random selection
+    StorageServer **servers = malloc(total_servers * sizeof(StorageServer*));
+    s = st->ss_list;
+    for (int i = 0; i < total_servers; i++) {
+        servers[i] = s;
+        s = s->next;
+    }
+    
+    // Shuffle and pick first 'servers_to_pick' servers
+    srand(time(NULL));
+    for (int i = 0; i < total_servers - 1; i++) {
+        int j = i + rand() % (total_servers - i);
+        StorageServer *temp = servers[i];
+        servers[i] = servers[j];
+        servers[j] = temp;
+    }
+    
+    // Create linked list of selected servers
+    StorageServerRef *head = NULL, *prev = NULL;
+    for (int i = 0; i < servers_to_pick; i++) {
+        StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+        ssr->host = strdup(servers[i]->host);
+        ssr->port = servers[i]->port;
+        ssr->id = servers[i]->id;
+        
+        if (!head) {
+            head = ssr;
+        } else {
+            prev->next = ssr;
+        }
+        prev = ssr;
+    }
+    
+    free(servers);
+    return head;
+}
+
+StorageServerRef *nm_get_available_server(FileMeta *fm) {
+    // Return the first available server from the file's storage servers
+    // In a real implementation, this would check server health
+    return fm->storage_servers;
+}
+
+StorageServer *nm_pick_ss(NMState *st) {
+    // Legacy function - return first available server
+    return st->ss_list;
 }

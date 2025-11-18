@@ -28,7 +28,19 @@ void log_close() {
 
 static void vlog_write(const char *lvl, const char *fmt, va_list ap) {
     char t[32]; ts(t, sizeof(t));
-    if (!g_logf) g_logf = stderr;
+    
+    // Always log to terminal (stdout/stderr)
+    FILE *terminal = strcmp(lvl, "ERROR") == 0 ? stderr : stdout;
+    fprintf(terminal, "[%s] %s ", t, lvl);
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    vfprintf(terminal, fmt, ap_copy);
+    fprintf(terminal, "\n");
+    fflush(terminal);
+    va_end(ap_copy);
+    
+    // Also log to file if available
+    if (!g_logf) return; // Only terminal logging if no file
     fprintf(g_logf, "[%s] %s ", t, lvl);
     vfprintf(g_logf, fmt, ap);
     fprintf(g_logf, "\n");

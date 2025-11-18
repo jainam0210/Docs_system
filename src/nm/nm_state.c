@@ -33,62 +33,165 @@ NMState *nm_state_load(const char *data_dir) {
     fu_mkdirs(data_dir);
     st->files = hm_create(2048);
     st->users = hm_create(1024);
+    st->active_sessions = NULL;
+    st->all_users = NULL;
     st->ss_list = NULL;
     st->next_ss_id = 1;
     pthread_mutex_init(&st->state_mutex, NULL);
 
-    // simplistic persistence: one index file listing files and minimal metadata
+    // Enhanced persistence: load all file metadata including ACL and timestamps
     char idx[1024]; snprintf(idx, sizeof(idx), "%s/index.tsv", data_dir);
     size_t len; char *data = fu_read_all(idx, &len);
     if (!data) return st; // empty
 
     char *line = strtok(data, "\n");
     while (line) {
-        // name\towner\tservers (where servers is host1:port1,host2:port2,host3:port3)
-        char name[256], owner[256], servers[1024];
-        if (sscanf(line, "%255[^\t]\t%255[^\t]\t%1023[^\t\n]", name, owner, servers) == 3) {
-            FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
-            fm->name = strdup(name);
-            fm->owner = strdup(owner);
-            fm->created = fm->modified = fm->last_access = time(NULL);
-            
-            // Parse storage servers
-            char *server_token = strtok(servers, ",");
-            StorageServerRef *prev_ssr = NULL;
-            while (server_token) {
-                char host[256]; int port;
-                if (sscanf(server_token, "%255[^:]:%d", host, &port) == 2) {
-                    StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
-                    ssr->host = strdup(host);
-                    ssr->port = (uint16_t)port;
-                    if (!fm->storage_servers) {
-                        fm->storage_servers = ssr;
-                    } else {
-                        prev_ssr->next = ssr;
-                    }
-                    prev_ssr = ssr;
-                }
-                server_token = strtok(NULL, ",");
+        // Enhanced format: name|owner|words|chars|created|modified|last_access|last_accessor|servers|acl
+        // Fall back to old format if needed: name\towner\tservers
+        if (strchr(line, '|')) {
+            // New enhanced format
+            char *parts[10];
+            int part_count = 0;
+            char *token = strtok(line, "|");
+            while (token && part_count < 10) {
+                parts[part_count++] = token;
+                token = strtok(NULL, "|");
             }
             
-            hm_put(st->files, fm->name, fm, NULL);
-            // grant owner RW by default
-            nm_acl_grant(fm, owner, true);
+            if (part_count >= 9) {
+                FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
+                fm->name = strdup(parts[0]);
+                fm->owner = strdup(parts[1]);
+                fm->words = (size_t)atoll(parts[2]);
+                fm->chars = (size_t)atoll(parts[3]);
+                fm->created = (time_t)atol(parts[4]);
+                fm->modified = (time_t)atol(parts[5]);
+                fm->last_access = (time_t)atol(parts[6]);
+                if (strlen(parts[7]) > 0) fm->last_accessor = strdup(parts[7]);
+                
+                // Parse storage servers
+                char *server_token = strtok(parts[8], ",");
+                StorageServerRef *prev_ssr = NULL;
+                while (server_token) {
+                    char host[256]; int port;
+                    if (sscanf(server_token, "%255[^:]:%d", host, &port) == 2) {
+                        StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                        ssr->host = strdup(host);
+                        ssr->port = (uint16_t)port;
+                        if (!fm->storage_servers) {
+                            fm->storage_servers = ssr;
+                        } else {
+                            prev_ssr->next = ssr;
+                        }
+                        prev_ssr = ssr;
+                    }
+                    server_token = strtok(NULL, ",");
+                }
+                
+                // Parse ACL
+                if (part_count > 9 && strlen(parts[9]) > 0) {
+                    char *acl_token = strtok(parts[9], ",");
+                    while (acl_token) {
+                        char user[256]; char perm;
+                        if (sscanf(acl_token, "%255[^:]:%c", user, &perm) == 2) {
+                            nm_acl_grant(fm, user, perm == 'w');
+                        }
+                        acl_token = strtok(NULL, ",");
+                    }
+                } else {
+                    // Grant owner RW by default if no ACL
+                    nm_acl_grant(fm, fm->owner, true);
+                }
+                
+                hm_put(st->files, fm->name, fm, NULL);
+            }
+        } else {
+            // Old format fallback: name\towner\tservers
+            char name[256], owner[256], servers[1024];
+            if (sscanf(line, "%255[^\t]\t%255[^\t]\t%1023[^\t\n]", name, owner, servers) == 3) {
+                FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
+                fm->name = strdup(name);
+                fm->owner = strdup(owner);
+                fm->created = fm->modified = fm->last_access = time(NULL);
+                
+                // Parse storage servers
+                char *server_token = strtok(servers, ",");
+                StorageServerRef *prev_ssr = NULL;
+                while (server_token) {
+                    char host[256]; int port;
+                    if (sscanf(server_token, "%255[^:]:%d", host, &port) == 2) {
+                        StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                        ssr->host = strdup(host);
+                        ssr->port = (uint16_t)port;
+                        if (!fm->storage_servers) {
+                            fm->storage_servers = ssr;
+                        } else {
+                            prev_ssr->next = ssr;
+                        }
+                        prev_ssr = ssr;
+                    }
+                    server_token = strtok(NULL, ",");
+                }
+                
+                hm_put(st->files, fm->name, fm, NULL);
+                // grant owner RW by default
+                nm_acl_grant(fm, owner, true);
+            }
         }
         line = strtok(NULL, "\n");
     }
     free(data);
+    
+    // Load user sessions
+    char sessions_file[1024]; snprintf(sessions_file, sizeof(sessions_file), "%s/sessions.dat", data_dir);
+    size_t sessions_len;
+    char *sessions_data = fu_read_all(sessions_file, &sessions_len);
+    if (sessions_data) {
+        char *session_line = strtok(sessions_data, "\n");
+        while (session_line) {
+            char username[256];
+            long login_time, last_activity;
+            int is_active;
+            if (sscanf(session_line, "%255[^|]|%ld|%ld|%d", username, &login_time, &last_activity, &is_active) == 4) {
+                UserSession *user_session = (UserSession*)calloc(1, sizeof(UserSession));
+                user_session->username = strdup(username);
+                user_session->login_time = (time_t)login_time;
+                user_session->last_activity = (time_t)last_activity;
+                user_session->is_active = is_active ? true : false;
+                user_session->next = st->all_users;
+                st->all_users = user_session;
+                
+                // Add to active sessions if still active (though usually they won't be after restart)
+                if (is_active) {
+                    UserSession *active_session = (UserSession*)calloc(1, sizeof(UserSession));
+                    active_session->username = strdup(username);
+                    active_session->login_time = user_session->login_time;
+                    active_session->last_activity = user_session->last_activity;
+                    active_session->is_active = true;
+                    active_session->next = st->active_sessions;
+                    st->active_sessions = active_session;
+                }
+            }
+            session_line = strtok(NULL, "\n");
+        }
+        free(sessions_data);
+    }
     return st;
 }
 
 void nm_state_save(NMState *st) {
     char idx[1024]; snprintf(idx, sizeof(idx), "%s/index.tsv", st->data_dir);
     FILE *f = fopen(idx, "wb"); if (!f) return;
+    
+    // Enhanced format: name|owner|words|chars|created|modified|last_access|last_accessor|servers|acl
     for (size_t i = 0; i < st->files->nbuckets; ++i) {
         HMEntry *e = st->files->buckets[i];
         while (e) {
             FileMeta *fm = (FileMeta*)e->value;
-            fprintf(f, "%s\t%s\t", fm->name, fm->owner);
+            fprintf(f, "%s|%s|%zu|%zu|%ld|%ld|%ld|%s|", 
+                   fm->name, fm->owner, fm->words, fm->chars,
+                   (long)fm->created, (long)fm->modified, (long)fm->last_access,
+                   fm->last_accessor ? fm->last_accessor : "");
             
             // Write storage servers as comma-separated list
             StorageServerRef *ssr = fm->storage_servers;
@@ -99,17 +202,59 @@ void nm_state_save(NMState *st) {
                 first = false;
                 ssr = ssr->next;
             }
+            fprintf(f, "|");
+            
+            // Write ACL as user1:w,user2:r format
+            Access *acl = fm->acl;
+            first = true;
+            while (acl) {
+                if (!first) fprintf(f, ",");
+                fprintf(f, "%s:%c", acl->user, acl->can_write ? 'w' : 'r');
+                first = false;
+                acl = acl->next;
+            }
             fprintf(f, "\n");
             e = e->next;
         }
     }
     fclose(f);
+    
+    // Save user sessions
+    char sessions_file[1024]; snprintf(sessions_file, sizeof(sessions_file), "%s/sessions.dat", st->data_dir);
+    FILE *sf = fopen(sessions_file, "wb");
+    if (sf) {
+        UserSession *user = st->all_users;
+        while (user) {
+            fprintf(sf, "%s|%ld|%ld|%d\n", user->username, 
+                   (long)user->login_time, (long)user->last_activity, user->is_active ? 1 : 0);
+            user = user->next;
+        }
+        fclose(sf);
+    }
 }
 
 void nm_state_free(NMState *st) {
     if (!st) return;
     hm_free(st->files, free_filemeta);
     hm_free(st->users, NULL);
+    
+    // Free user sessions
+    UserSession *session = st->active_sessions;
+    while (session) { 
+        UserSession *next = session->next; 
+        free(session->username); 
+        free(session); 
+        session = next; 
+    }
+    
+    session = st->all_users;
+    while (session) { 
+        UserSession *next = session->next; 
+        free(session->username); 
+        free(session); 
+        session = next; 
+    }
+    
     StorageServer *p = st->ss_list;
     while (p) { StorageServer *n = p->next; free(p->host); free(p); p = n; }
     pthread_mutex_destroy(&st->state_mutex);
@@ -265,4 +410,120 @@ StorageServerRef *nm_get_available_server(FileMeta *fm) {
 StorageServer *nm_pick_ss(NMState *st) {
     // Legacy function - return first available server
     return st->ss_list;
+}
+
+// User session management functions
+void nm_user_login(NMState *st, const char *username) {
+    if (!st || !username) return;
+    
+    time_t now = time(NULL);
+    
+    // Check if user already has an active session
+    UserSession *session = st->active_sessions;
+    while (session) {
+        if (strcmp(session->username, username) == 0) {
+            session->last_activity = now;
+            session->is_active = true;
+            return;
+        }
+        session = session->next;
+    }
+    
+    // Create new active session
+    UserSession *new_session = (UserSession*)calloc(1, sizeof(UserSession));
+    new_session->username = strdup(username);
+    new_session->login_time = now;
+    new_session->last_activity = now;
+    new_session->is_active = true;
+    new_session->next = st->active_sessions;
+    st->active_sessions = new_session;
+    
+    // Add to all users list if not already there
+    UserSession *all_user = st->all_users;
+    while (all_user) {
+        if (strcmp(all_user->username, username) == 0) {
+            all_user->is_active = true;
+            all_user->last_activity = now;
+            return; // Already in all users list
+        }
+        all_user = all_user->next;
+    }
+    
+    // Add to all users list
+    UserSession *new_all_user = (UserSession*)calloc(1, sizeof(UserSession));
+    new_all_user->username = strdup(username);
+    new_all_user->login_time = now;
+    new_all_user->last_activity = now;
+    new_all_user->is_active = true;
+    new_all_user->next = st->all_users;
+    st->all_users = new_all_user;
+}
+
+void nm_user_logout(NMState *st, const char *username) {
+    if (!st || !username) return;
+    
+    UserSession *session = st->active_sessions;
+    UserSession *prev = NULL;
+    
+    while (session) {
+        if (strcmp(session->username, username) == 0) {
+            session->is_active = false;
+            // Remove from active sessions
+            if (prev) {
+                prev->next = session->next;
+            } else {
+                st->active_sessions = session->next;
+            }
+            
+            // Update in all users list
+            UserSession *all_user = st->all_users;
+            while (all_user) {
+                if (strcmp(all_user->username, username) == 0) {
+                    all_user->is_active = false;
+                    break;
+                }
+                all_user = all_user->next;
+            }
+            
+            free(session->username);
+            free(session);
+            return;
+        }
+        prev = session;
+        session = session->next;
+    }
+}
+
+void nm_user_update_activity(NMState *st, const char *username) {
+    if (!st || !username) return;
+    
+    time_t now = time(NULL);
+    
+    // Update active session
+    UserSession *session = st->active_sessions;
+    while (session) {
+        if (strcmp(session->username, username) == 0) {
+            session->last_activity = now;
+            break;
+        }
+        session = session->next;
+    }
+    
+    // Update all users list
+    UserSession *all_user = st->all_users;
+    while (all_user) {
+        if (strcmp(all_user->username, username) == 0) {
+            all_user->last_activity = now;
+            break;
+        }
+        all_user = all_user->next;
+    }
+}
+
+UserSession *nm_get_active_users(NMState *st) {
+    return st ? st->active_sessions : NULL;
+}
+
+UserSession *nm_get_all_users(NMState *st) {
+    return st ? st->all_users : NULL;
 }

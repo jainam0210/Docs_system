@@ -48,13 +48,15 @@ static void vlog_write(const char *lvl, const char *fmt, va_list ap) {
 }
 
 void log_info(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
+    va_list ap; 
+    va_start(ap, fmt);
     vlog_write("INFO", fmt, ap);
     va_end(ap);
 }
 
 void log_error(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
+    va_list ap; 
+    va_start(ap, fmt);
     vlog_write("ERROR", fmt, ap);
     va_end(ap);
 }

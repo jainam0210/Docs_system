@@ -5,6 +5,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 static void free_frec(void *p) {
     FileRec *fr = (FileRec*)p;
@@ -36,6 +38,35 @@ SSState *ss_state_load(const char *root) {
     char files_dir[1024]; snprintf(files_dir, sizeof(files_dir), "%s/files", root);
     fu_mkdirs(files_dir);
     st->files = hm_create(1024);
+    
+    // Discover existing files on disk and load them into state
+    DIR *dir = opendir(files_dir);
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            // Skip . and .. and hidden files (undo backups)
+            if (entry->d_name[0] == '.') continue;
+            
+            // Check if it's a regular file
+            char fullpath[2048];
+            snprintf(fullpath, sizeof(fullpath), "%s/%s", files_dir, entry->d_name);
+            struct stat st_buf;
+            if (stat(fullpath, &st_buf) == 0 && S_ISREG(st_buf.st_mode)) {
+                // Create FileRec entry for this existing file
+                FileRec *fr = (FileRec*)calloc(1, sizeof(FileRec));
+                fr->name = strdup(entry->d_name);
+                fr->path = strdup(fullpath);
+                char prev[2048];
+                snprintf(prev, sizeof(prev), "%s/.%s.prev", files_dir, entry->d_name);
+                fr->prev_path = strdup(prev);
+                fr->locks = NULL;
+                fr->undo_stack = NULL;
+                hm_put(st->files, fr->name, fr, NULL);
+            }
+        }
+        closedir(dir);
+    }
+    
     return st;
 }
 
@@ -73,4 +104,35 @@ int ss_delete_file(SSState *st, const char *name) {
     remove(fr->prev_path);
     free_frec(fr);
     return 0;
+}
+
+char **ss_list_all_files(SSState *st, int *count) {
+    // Count files first
+    int n = 0;
+    for (size_t i = 0; i < st->files->nbuckets; i++) {
+        HMEntry *e = st->files->buckets[i];
+        while (e) { n++; e = e->next; }
+    }
+    
+    if (n == 0) {
+        *count = 0;
+        return NULL;
+    }
+    
+    // Allocate array
+    char **list = (char**)malloc(n * sizeof(char*));
+    int idx = 0;
+    
+    // Collect file names
+    for (size_t i = 0; i < st->files->nbuckets; i++) {
+        HMEntry *e = st->files->buckets[i];
+        while (e) {
+            FileRec *fr = (FileRec*)e->value;
+            list[idx++] = strdup(fr->name);
+            e = e->next;
+        }
+    }
+    
+    *count = n;
+    return list;
 }

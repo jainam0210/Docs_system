@@ -63,6 +63,12 @@ static void update_stats_from_text(FileMeta *fm, const char *text, const char *a
     fm->last_accessor = accessor ? strdup(accessor) : NULL;
 }
 
+// Helper to update last_modified timestamp (called after WRITE/UNDO operations)
+static void update_last_modified(FileMeta *fm) {
+    if (!fm) return;
+    fm->modified = time(NULL);
+}
+
 static int ss_send_simple(const char *host, uint16_t port, const char *line, char **out_text) {
     int fd = su_connect(host, port);
     if (fd < 0) return -1;
@@ -153,20 +159,86 @@ static void handle_client(int fd) {
         if (strcmp(tokens[0], "REGISTER") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing username"); continue; }
             snprintf(username, sizeof(username), "%s", tokens[1]);
+            pthread_mutex_lock(&G_ST->state_mutex);
             nm_register_user(G_ST, username);
-            nm_info("Client registered: %s", username);
+            nm_user_login(G_ST, username);
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            nm_info("Client registered and logged in: %s", username);
             proto_send_ok(fd);
             continue;
         }
         if (!*username) { proto_send_err(fd, ERR_UNAUTHORIZED, "Register first"); continue; }
+        
+        // Update user activity for any command
+        pthread_mutex_lock(&G_ST->state_mutex);
+        nm_user_update_activity(G_ST, username);
+        pthread_mutex_unlock(&G_ST->state_mutex);
 
         if (strcmp(tokens[0], "LIST") == 0) {
             proto_send_ok(fd);
-            // list users
-            for (size_t i = 0; i < G_ST->users->nbuckets; ++i) {
-                HMEntry *e = G_ST->users->buckets[i];
-                while (e) { su_send_line(fd, e->key); e = e->next; }
+            // List only currently active/logged in users
+            pthread_mutex_lock(&G_ST->state_mutex);
+            UserSession *active = nm_get_active_users(G_ST);
+            if (!active) {
+                su_send_line(fd, "No users currently logged in");
+            } else {
+                while (active) {
+                    char user_info[256];
+                    char time_str[64];
+                    struct tm *tm_info = localtime(&active->login_time);
+                    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+                    snprintf(user_info, sizeof(user_info), "%s (online since: %s)", 
+                            active->username, time_str);
+                    su_send_line(fd, user_info);
+                    active = active->next;
+                }
             }
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            su_send_line(fd, ".");
+        } else if (strcmp(tokens[0], "USERS") == 0) {
+            proto_send_ok(fd);
+            
+            pthread_mutex_lock(&G_ST->state_mutex);
+            
+            // Display active users
+            su_send_line(fd, "=== ACTIVE USERS ===");
+            UserSession *active = nm_get_active_users(G_ST);
+            if (!active) {
+                su_send_line(fd, "No active users");
+            } else {
+                while (active) {
+                    char time_str[64];
+                    struct tm *tm_info = localtime(&active->login_time);
+                    strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+                    char user_info[256];
+                    snprintf(user_info, sizeof(user_info), "[ACTIVE] %s (logged in: %s)", 
+                            active->username, time_str);
+                    su_send_line(fd, user_info);
+                    active = active->next;
+                }
+            }
+            
+            // Display all users who have ever logged in
+            su_send_line(fd, "");
+            su_send_line(fd, "=== ALL REGISTERED USERS ===");
+            UserSession *all_users = nm_get_all_users(G_ST);
+            if (!all_users) {
+                su_send_line(fd, "No users registered");
+            } else {
+                while (all_users) {
+                    char last_seen[64];
+                    struct tm *tm_info = localtime(&all_users->last_activity);
+                    strftime(last_seen, sizeof(last_seen), "%Y-%m-%d %H:%M:%S", tm_info);
+                    char user_info[256];
+                    snprintf(user_info, sizeof(user_info), "[%s] %s (last seen: %s)", 
+                            all_users->is_active ? "ACTIVE" : "OFFLINE", 
+                            all_users->username, last_seen);
+                    su_send_line(fd, user_info);
+                    all_users = all_users->next;
+                }
+            }
+            
+            pthread_mutex_unlock(&G_ST->state_mutex);
             su_send_line(fd, ".");
         } else if (strcmp(tokens[0], "VIEW") == 0) {
             int all = 0, detailed = 0;
@@ -383,7 +455,14 @@ static void handle_client(int fd) {
                         char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
                         char *txt2 = NULL;
                         int rc2 = ss_send_to_all(fm, req2, &txt2);
-                        if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
+                        if (rc2 == 0 && txt2) { 
+                            pthread_mutex_lock(&G_ST->state_mutex); 
+                            update_stats_from_text(fm, txt2, username);
+                            update_last_modified(fm); // Spec requires: update last_modified on writes
+                            nm_state_save(G_ST); 
+                            pthread_mutex_unlock(&G_ST->state_mutex); 
+                            free(txt2); 
+                        }
                         proto_send_text_block(fd, "Write successful");
                     }
                     else if (r > 0 && strncmp(resp2, "ERR", 3) == 0) { nm_error("WRITE commit %s by %s: %s", fm->name, username, resp2 + 4); proto_send_err(fd, ERR_RANGE, resp2 + 4); }
@@ -398,7 +477,15 @@ static void handle_client(int fd) {
             if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
             char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "UNDO %s", fm->name);
             int rc = ss_send_to_all(fm, req, NULL);
-            if (rc == 0) proto_send_text_block(fd, "Undo Successful!"); else proto_send_err(fd, ERR_INTERNAL, "Undo failed");
+            if (rc == 0) {
+                pthread_mutex_lock(&G_ST->state_mutex);
+                update_last_modified(fm); // Spec requires: update last_modified on undo
+                nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                proto_send_text_block(fd, "Undo Successful!");
+            } else {
+                proto_send_err(fd, ERR_INTERNAL, "Undo failed");
+            }
         } else if (strcmp(tokens[0], "STREAM") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -459,6 +546,69 @@ static void handle_ss(int fd, const char *peer_ip) {
         uint16_t port = (uint16_t)atoi(tok[1]);
         nm_add_ss(G_ST, peer_ip, port);
         proto_send_ok(fd);
+        
+        // Receive file synchronization list from SS
+        char sync_line[PROTO_MAX_LINE];
+        ssize_t m = su_recv_line(fd, sync_line, sizeof(sync_line));
+        if (m > 0 && str_startswith(sync_line, "SYNC_FILES ")) {
+            int file_count = atoi(sync_line + 11);
+            nm_info("SS %s:%u syncing %d files", peer_ip, port, file_count);
+            
+            pthread_mutex_lock(&G_ST->state_mutex);
+            for (int i = 0; i < file_count; i++) {
+                char filename[PROTO_MAX_LINE];
+                ssize_t fn = su_recv_line(fd, filename, sizeof(filename));
+                if (fn <= 0) break;
+                str_trim(filename);
+                
+                // Check if NM already knows about this file
+                FileMeta *existing = nm_get_file(G_ST, filename);
+                if (!existing) {
+                    // Create metadata entry for discovered file
+                    FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
+                    fm->name = strdup(filename);
+                    fm->owner = strdup("unknown");  // Will be updated on first access
+                    fm->created = fm->modified = fm->last_access = time(NULL);
+                    
+                    // Add this SS as storage location
+                    StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                    ssr->host = strdup(peer_ip);
+                    ssr->port = port;
+                    fm->storage_servers = ssr;
+                    
+                    // Grant owner RW access (will be corrected on first use)
+                    nm_acl_grant(fm, "unknown", true);
+                    
+                    hm_put(G_ST->files, fm->name, fm, NULL);
+                    nm_info("Discovered file from SS: %s", filename);
+                } else {
+                    // File exists - check if this SS is in the list
+                    bool found = false;
+                    StorageServerRef *ssr = existing->storage_servers;
+                    while (ssr) {
+                        if (strcmp(ssr->host, peer_ip) == 0 && ssr->port == port) {
+                            found = true;
+                            break;
+                        }
+                        ssr = ssr->next;
+                    }
+                    
+                    // Add this SS if not already listed
+                    if (!found) {
+                        StorageServerRef *new_ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                        new_ssr->host = strdup(peer_ip);
+                        new_ssr->port = port;
+                        new_ssr->next = existing->storage_servers;
+                        existing->storage_servers = new_ssr;
+                        nm_info("Added SS to existing file: %s", filename);
+                    }
+                }
+            }
+            nm_state_save(G_ST);  // Persist discovered files
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            
+            proto_send_ok(fd);  // Acknowledge sync completion
+        }
     }
     su_close(fd);
 }
@@ -477,6 +627,69 @@ static void *conn_thread(void *arg) {
             nm_add_ss(G_ST, ci->peer_ip, port);
             nm_info("REGISTER_SS from %s:%u -> port=%u", ci->peer_ip, ci->peer_port, port);
             proto_send_ok(fd);
+            
+            // Receive file synchronization list from SS
+            char sync_line[PROTO_MAX_LINE];
+            ssize_t m = su_recv_line(fd, sync_line, sizeof(sync_line));
+            if (m > 0 && str_startswith(sync_line, "SYNC_FILES ")) {
+                int file_count = atoi(sync_line + 11);
+                nm_info("SS %s:%u syncing %d files", ci->peer_ip, port, file_count);
+                
+                pthread_mutex_lock(&G_ST->state_mutex);
+                for (int i = 0; i < file_count; i++) {
+                    char filename[PROTO_MAX_LINE];
+                    ssize_t fn = su_recv_line(fd, filename, sizeof(filename));
+                    if (fn <= 0) break;
+                    str_trim(filename);
+                    
+                    // Check if NM already knows about this file
+                    FileMeta *existing = nm_get_file(G_ST, filename);
+                    if (!existing) {
+                        // Create metadata entry for discovered file
+                        FileMeta *fm = (FileMeta*)calloc(1, sizeof(FileMeta));
+                        fm->name = strdup(filename);
+                        fm->owner = strdup("unknown");  // Will be updated on first access
+                        fm->created = fm->modified = fm->last_access = time(NULL);
+                        
+                        // Add this SS as storage location
+                        StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                        ssr->host = strdup(ci->peer_ip);
+                        ssr->port = port;
+                        fm->storage_servers = ssr;
+                        
+                        // Grant owner RW access (will be corrected on first use)
+                        nm_acl_grant(fm, "unknown", true);
+                        
+                        hm_put(G_ST->files, fm->name, fm, NULL);
+                        nm_info("Discovered file from SS: %s", filename);
+                    } else {
+                        // File exists - check if this SS is in the list
+                        bool found = false;
+                        StorageServerRef *ssr = existing->storage_servers;
+                        while (ssr) {
+                            if (strcmp(ssr->host, ci->peer_ip) == 0 && ssr->port == port) {
+                                found = true;
+                                break;
+                            }
+                            ssr = ssr->next;
+                        }
+                        
+                        // Add this SS if not already listed
+                        if (!found) {
+                            StorageServerRef *new_ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
+                            new_ssr->host = strdup(ci->peer_ip);
+                            new_ssr->port = port;
+                            new_ssr->next = existing->storage_servers;
+                            existing->storage_servers = new_ssr;
+                            nm_info("Added SS to existing file: %s", filename);
+                        }
+                    }
+                }
+                nm_state_save(G_ST);  // Persist discovered files
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                
+                proto_send_ok(fd);  // Acknowledge sync completion
+            }
         }
         su_close(fd);
     } else {
@@ -765,6 +978,15 @@ static void *conn_thread(void *arg) {
                 proto_send_err(fd, ERR_BAD_REQUEST, "Unknown command");
             }
         }
+        
+        // Handle user logout when connection closes
+        if (*username) {
+            pthread_mutex_lock(&G_ST->state_mutex);
+            nm_user_logout(G_ST, username);
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            nm_info("Client disconnected: %s", username);
+        }
+        
         su_close(fd);
     }
     free(ci);

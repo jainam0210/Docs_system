@@ -41,5 +41,6 @@ void ss_state_free(SSState *st);
 FileRec *ss_get_or_create_file(SSState *st, const char *name);
 FileRec *ss_get_file(SSState *st, const char *name);
 int ss_delete_file(SSState *st, const char *name);
+char **ss_list_all_files(SSState *st, int *count);  // List all files for NM sync
 
 #endif // SS_STATE_H

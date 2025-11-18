@@ -152,14 +152,34 @@ static int register_with_nm_retry(const char *nm_host, uint16_t nm_port, uint16_
             if (su_send_line(nfd, reg) >= 0) {
                 char resp[PROTO_MAX_LINE];
                 ssize_t n = su_recv_line(nfd, resp, sizeof(resp));
-                su_close(nfd);
                 if (n > 0 && strncmp(resp, "OK", 2) == 0) {
-                    log_info("Registered to NM %s:%u for port %u", nm_host, nm_port, ss_port);
+                    // Send file list to NM for synchronization
+                    int file_count = 0;
+                    char **files = ss_list_all_files(G_ST, &file_count);
+                    
+                    if (file_count > 0 && files) {
+                        // Send SYNC_FILES command with file list
+                        char sync_cmd[256];
+                        snprintf(sync_cmd, sizeof(sync_cmd), "SYNC_FILES %d", file_count);
+                        su_send_line(nfd, sync_cmd);
+                        
+                        // Send each filename
+                        for (int j = 0; j < file_count; j++) {
+                            su_send_line(nfd, files[j]);
+                            free(files[j]);
+                        }
+                        free(files);
+                        
+                        // Wait for sync acknowledgment
+                        su_recv_line(nfd, resp, sizeof(resp));
+                    }
+                    
+                    su_close(nfd);
+                    log_info("Registered to NM %s:%u for port %u with %d files", nm_host, nm_port, ss_port, file_count);
                     return 0;
                 }
-            } else {
-                su_close(nfd);
             }
+            su_close(nfd);
         }
         log_info("Register to NM failed, retrying...");
         sleep(1);
@@ -246,6 +266,20 @@ static void *client_thread(void *arg) {
             }
             
             log_info("WRITE lock %s sidx=%d by %s", fname, sidx, user);
+            
+            // Capture OLD content for undo BEFORE modification (spec: only one undo level)
+            // Clear any existing undo stack first
+            pthread_mutex_lock(&G_LOCK_MUTEX);
+            while (fr->undo_stack) {
+                UndoFlashcard *card = fr->undo_stack;
+                fr->undo_stack = card->next;
+                free(card->content);
+                free(card);
+            }
+            pthread_mutex_unlock(&G_LOCK_MUTEX);
+            
+            // Push current (OLD) content to undo stack
+            push_undo_flashcard(fr, content, user);
             
             // ack lock acceptance
             su_send_line(fd, "OK");
@@ -359,9 +393,6 @@ static void *client_thread(void *arg) {
                     // If yes, we need to inform the NM to re-index the file
                     int has_delimiter = (strpbrk(content, ".!?") != NULL);
                     
-                    // Before saving, push undo flashcard of CURRENT content (pre-commit)
-                    push_undo_flashcard(fr, content, user);
-
                     // save and unlock
                     size_t clen = strlen(content);
                     fu_write_all(fr->path, content, clen);
@@ -384,6 +415,37 @@ static void *client_thread(void *arg) {
                 if (!sp) continue;
                 *sp = '\0'; int widx = atoi(edit); const char *ins = sp + 1;
                 
+                // Spec requires: word index validation - negative or > word_count+1 should error
+                // Get current sentence word count for validation
+                const char *sent_beg[2048]; size_t sent_len[2048];
+                int sent_count = split_sentences(content, sent_beg, sent_len, 2048);
+                
+                int max_word_idx = 0;
+                if (sidx >= 0 && sidx < sent_count) {
+                    // Count words in this sentence
+                    char *sent_copy = (char*)malloc(sent_len[sidx] + 1);
+                    memcpy(sent_copy, sent_beg[sidx], sent_len[sidx]);
+                    sent_copy[sent_len[sidx]] = '\0';
+                    
+                    char *word = strtok(sent_copy, " \t\r\n");
+                    while (word) {
+                        max_word_idx++;
+                        word = strtok(NULL, " \t\r\n");
+                    }
+                    free(sent_copy);
+                }
+                
+                // Validate index range: must be >= 0 and <= word_count + 1
+                if (widx < 0 || widx > max_word_idx + 1) {
+                    // Send error and abort write
+                    unlock_sentence(fr, sidx, user);
+                    for (int i=0;i<cnt;i++) free(edits[i].text);
+                    free(edits);
+                    free(content);
+                    proto_send_err(fd, ERR_RANGE, "Word index out of range");
+                    goto write_done;
+                }
+                
                 // Allow text with delimiters - they will be handled during sentence reconstruction
                 // The system will automatically create new sentences when delimiters are present
                 
@@ -394,6 +456,7 @@ static void *client_thread(void *arg) {
                 }
                 last_idx_seen = widx;
             }
+            write_done:; // Label for error cleanup
         } else if (strcmp(tok[0], "UNDO") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileRec *fr = ss_get_file(G_ST, tok[1]);

@@ -40,9 +40,19 @@ typedef struct StorageServer {
     struct StorageServer *next;
 } StorageServer;
 
+typedef struct UserSession {
+    char *username;
+    time_t login_time;
+    time_t last_activity;
+    bool is_active;
+    struct UserSession *next;
+} UserSession;
+
 typedef struct NMState {
     HashMap *files; // key: filename -> FileMeta*
     HashMap *users; // username -> (void*)1
+    UserSession *active_sessions; // Linked list of active user sessions
+    UserSession *all_users; // Linked list of all users who have ever logged in
     StorageServer *ss_list;
     int next_ss_id;
     char data_dir[512];
@@ -68,5 +78,12 @@ void nm_register_user(NMState *st, const char *user);
 bool nm_user_exists(NMState *st, const char *user);
 void nm_add_ss(NMState *st, const char *host, uint16_t port);
 StorageServer *nm_pick_ss(NMState *st);
+
+// User session management
+void nm_user_login(NMState *st, const char *username);
+void nm_user_logout(NMState *st, const char *username);
+void nm_user_update_activity(NMState *st, const char *username);
+UserSession *nm_get_active_users(NMState *st);
+UserSession *nm_get_all_users(NMState *st);
 
 #endif // NM_STATE_H

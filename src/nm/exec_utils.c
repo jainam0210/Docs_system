@@ -9,8 +9,8 @@
 #include <ctype.h>
 #include "../common/log.h"
 
-// Helper function to split text by sentence delimiters (. ! ?)
-// Split script into logical commands; conservative: treat punctuation (.!?), newline and semicolon as boundaries
+// Helper function to split text by newlines (proper shell command separation)
+// Spec requires executing file content as shell commands, not sentence-based
 static int split_into_commands(const char *text, char ***out_commands) {
     int capacity = 16;
     int count = 0;
@@ -21,9 +21,9 @@ static int split_into_commands(const char *text, char ***out_commands) {
     const char *p = text;
     
     while (*p) {
-        // Treat delimiters as end of a command
-    if (*p == '.' || *p == '!' || *p == '?' || *p == '\n' || *p == ';') {
-            // Extract sentence (without the delimiter)
+        // Only treat newlines as command boundaries (not punctuation)
+        if (*p == '\n') {
+            // Extract line (without the newline)
             size_t len = p - start;
             if (len > 0) {
                 // Trim leading/trailing whitespace
@@ -45,16 +45,15 @@ static int split_into_commands(const char *text, char ***out_commands) {
                 }
             }
             
-            // Move past delimiter and any trailing whitespace
+            // Move past newline
             p++;
-            while (*p && isspace((unsigned char)*p)) p++;
             start = p;
         } else {
             p++;
         }
     }
     
-    // Handle trailing text without delimiter
+    // Handle trailing text without newline
     size_t len = p - start;
     while (len > 0 && isspace((unsigned char)start[0])) { start++; len--; }
     while (len > 0 && isspace((unsigned char)start[len-1])) { len--; }

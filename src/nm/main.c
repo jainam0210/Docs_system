@@ -409,7 +409,7 @@ static void handle_client(int fd) {
             if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
             if (strcmp(fm->owner, tokens[2]) == 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner cannot remove their own access."); continue; }
             pthread_mutex_lock(&G_ST->state_mutex);
-            if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
+            if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); char emsg[256]; snprintf(emsg, sizeof(emsg), "User %s never had this access", tokens[2]); proto_send_err(fd, ERR_NOT_FOUND, emsg); continue; }
             nm_acl_revoke(fm, tokens[2]);
             nm_state_save(G_ST);
             pthread_mutex_unlock(&G_ST->state_mutex);
@@ -883,7 +883,7 @@ static void *conn_thread(void *arg) {
                 if (strcmp(fm->owner, username) != 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner only"); continue; }
                 if (strcmp(fm->owner, tokens[2]) == 0) { proto_send_err(fd, ERR_FORBIDDEN, "Owner cannot remove their own access."); continue; }
                 pthread_mutex_lock(&G_ST->state_mutex);
-                if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); proto_send_err(fd, ERR_NOT_FOUND, "User does not have this access"); continue; }
+                if (!nm_user_has_read(fm, tokens[2])) { pthread_mutex_unlock(&G_ST->state_mutex); char emsg[256]; snprintf(emsg, sizeof(emsg), "User %s never had this access", tokens[2]); proto_send_err(fd, ERR_NOT_FOUND, emsg); continue; }
                 nm_acl_revoke(fm, tokens[2]);
                 nm_state_save(G_ST);
                 pthread_mutex_unlock(&G_ST->state_mutex);

@@ -37,6 +37,11 @@ typedef struct StorageServer {
     char *host;
     uint16_t port;
     int id;
+    // Health info (managed by NM):
+    bool healthy;           // last known health
+    int fail_count;         // consecutive failures
+    time_t last_check;      // last time we checked
+    time_t last_ok;         // last time it was healthy
     struct StorageServer *next;
 } StorageServer;
 

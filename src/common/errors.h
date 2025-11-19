@@ -11,7 +11,8 @@ enum ErrorCode {
     ERR_CONFLICT = 6,
     ERR_LOCKED = 7,
     ERR_RANGE = 8,
-    ERR_INTERNAL = 9
+    ERR_INTERNAL = 9,
+    ERR_CONSISTENCY = 10
 };
 
 #endif // ERRORS_H

@@ -604,8 +604,8 @@ Execute file content as bash commands on the Name Server:
 
 **How EXEC Works:**
 1. Reads file content from Storage Server
-2. **Splits content by sentence delimiters** (`.`, `!`, `?`)
-3. Each sentence becomes a **separate bash command**
+2. Splits content by NEWLINES (each line is one command)
+3. Each non-empty line becomes a separate bash command
 4. Commands execute sequentially on the Name Server
 5. Output is captured and returned to client
 
@@ -613,7 +613,10 @@ Execute file content as bash commands on the Name Server:
 
 File content (`diagnostics.txt`):
 ```
-echo Running diagnostics. pwd. ls -lh | head -n 5. echo Done!
+echo Running diagnostics
+pwd
+ls -lh | head -n 5
+echo Done
 ```
 
 This creates **4 separate commands**:
@@ -642,63 +645,58 @@ Done
 
 **Creating Executable Files:**
 
-Method 1: Write each command as a separate sentence:
+Method 1: Put one command per line in a single WRITE:
 ```
 > CREATE script.txt
 > WRITE script.txt 0
-write> 1 date. whoami. hostname. uptime.
+write> 4 date
+write> whoami
+write> hostname
+write> uptime
 write> ETIRW
 ```
 
-Method 2: Write commands across multiple WRITEs:
+Method 2: Add lines across multiple WRITEs (newline-separated):
 ```
 > CREATE script.txt
 > WRITE script.txt 0
-write> 1 echo Starting check.
+write> 1 echo Starting check
 write> ETIRW
 > WRITE script.txt 1
-write> 1 uptime.
+write> 1 uptime
 write> ETIRW
 > WRITE script.txt 2
-write> 1 echo Done!
+write> 1 echo Done
 write> ETIRW
 ```
 
 **Important Rules:**
 
-1. **Sentence Delimiters Create Commands:**
-   - Period (`.`), exclamation (`!`), question (`?`) end a command
-   - Each sentence = one bash command
+1. **Newlines Create Commands:**
+   - One command per line
+   - Empty lines are ignored
 
 2. **Pipes and Redirections Work:**
    ```
-   ls -la | grep txt.
-   df -h | head -n 10.
-   find . -name "*.c" | wc -l.
+   ls -la | grep txt
+   df -h | head -n 10
+   find . -name "*.c" | wc -l
    ```
 
 3. **Multi-word Commands:**
-   Keep entire command in one sentence:
+   Keep entire command on one line:
    ```
-   echo This is a long message.
+   echo This is a long message
    ```
 
-4. **Avoid Delimiters in Arguments:**
-   ```
-   # WRONG (period in number):
-   ls | head -n 5.
-   
-   # RIGHT (space before period):
-   ls | head -n 5 .
-   
-   # BETTER (use different delimiter):
-   ls | head -n 5!
-   ```
+4. **Avoid unintended newlines inside commands:**
+   - Commands must not span multiple lines
+   - Use `;` to chain multiple operations on the same line
 
 5. **Command Chaining:**
-   Use `;` within a sentence for multiple operations:
+   Use `;` on the same line for multiple operations:
    ```
-   cd /tmp; ls; pwd.
+   cd /tmp; ls; pwd
    ```
 
 **Sample Executable Files:**
@@ -706,28 +704,39 @@ write> ETIRW
 **System Info:**
 ```
 > WRITE sysinfo.txt 0
-write> 1 echo System Information. hostname. uname -r. uptime. free -h | grep Mem.
+write> 5 echo System Information
+write> hostname
+write> uname -r
+write> uptime
+write> free -h | grep Mem
 write> ETIRW
 ```
 
 **File Counter:**
 ```
 > WRITE count.txt 0
-write> 1 echo Counting files. find . -type f | wc -l. echo files found.
+write> 3 echo Counting files
+write> find . -type f | wc -l
+write> echo files found
 write> ETIRW
 ```
 
 **Network Check:**
 ```
 > WRITE netcheck.txt 0
-write> 1 echo Network Status. hostname -I. netstat -tuln | grep LISTEN | head -n 5.
+write> 3 echo Network Status
+write> hostname -I
+write> netstat -tuln | grep LISTEN | head -n 5
 write> ETIRW
 ```
 
 **Date and Time:**
 ```
 > WRITE datetime.txt 0
-write> 1 echo Current date and time:. date. echo Uptime:. uptime.
+write> 4 echo Current date and time:
+write> date
+write> echo Uptime:
+write> uptime
 write> ETIRW
 ```
 
@@ -753,6 +762,27 @@ ERR 4 Forbidden           # No read access
 ERR 9 Storage unavailable # SS disconnected
 ERR 5 Exec failed         # Execution error
 ```
+
+---
+
+### 4.13 STATUS - Storage Server Health
+
+Show health of registered Storage Servers as seen by the Name Server:
+
+```
+> STATUS
+```
+
+**Output:**
+```
+SS 1 127.0.0.1:6000 UP fails=0 last_ok=14:21:03 last_ck=14:21:03
+SS 2 127.0.0.1:6001 DOWN fails=3 last_ok=14:18:50 last_ck=14:21:01
+.
+```
+
+Notes:
+- NM probes SS instances periodically and prefers healthy replicas
+- Use this to diagnose routing/availability issues
 
 ---
 

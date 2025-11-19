@@ -344,6 +344,10 @@ void nm_add_ss(NMState *st, const char *host, uint16_t port) {
     ss->host = strdup(host);
     ss->port = port;
     ss->id = st->next_ss_id++;
+    ss->healthy = false; // unknown until first check
+    ss->fail_count = 0;
+    ss->last_check = 0;
+    ss->last_ok = 0;
     ss->next = st->ss_list;
     st->ss_list = ss;
 }
@@ -352,30 +356,29 @@ StorageServerRef *nm_pick_storage_servers(NMState *st, int count) {
     if (!st->ss_list || count <= 0) return NULL;
     
     // Count available storage servers
-    int total_servers = 0;
+    int total_servers = 0, healthy_servers = 0;
     StorageServer *s = st->ss_list;
-    while (s) {
-        total_servers++;
-        s = s->next;
-    }
+    while (s) { total_servers++; if (s->healthy) healthy_servers++; s = s->next; }
     
     if (total_servers == 0) return NULL;
     
     // Pick up to 'count' servers (or all available if less than count)
     int servers_to_pick = (count < total_servers) ? count : total_servers;
     
-    // Create array of available servers for random selection
-    StorageServer **servers = malloc(total_servers * sizeof(StorageServer*));
-    s = st->ss_list;
-    for (int i = 0; i < total_servers; i++) {
-        servers[i] = s;
-        s = s->next;
+    // Build selection pool: prefer healthy servers; fallback to all if none healthy
+    int pool_size = (healthy_servers > 0) ? healthy_servers : total_servers;
+    StorageServer **servers = malloc(pool_size * sizeof(StorageServer*));
+    s = st->ss_list; int idx = 0;
+    if (healthy_servers > 0) {
+        while (s) { if (s->healthy) servers[idx++] = s; s = s->next; }
+    } else {
+        while (s) { servers[idx++] = s; s = s->next; }
     }
     
     // Shuffle and pick first 'servers_to_pick' servers
     srand(time(NULL));
-    for (int i = 0; i < total_servers - 1; i++) {
-        int j = i + rand() % (total_servers - i);
+    for (int i = 0; i < pool_size - 1; i++) {
+        int j = i + rand() % (pool_size - i);
         StorageServer *temp = servers[i];
         servers[i] = servers[j];
         servers[j] = temp;
@@ -383,7 +386,7 @@ StorageServerRef *nm_pick_storage_servers(NMState *st, int count) {
     
     // Create linked list of selected servers
     StorageServerRef *head = NULL, *prev = NULL;
-    for (int i = 0; i < servers_to_pick; i++) {
+    for (int i = 0; i < servers_to_pick && i < pool_size; i++) {
         StorageServerRef *ssr = (StorageServerRef*)calloc(1, sizeof(StorageServerRef));
         ssr->host = strdup(servers[i]->host);
         ssr->port = servers[i]->port;
@@ -402,8 +405,9 @@ StorageServerRef *nm_pick_storage_servers(NMState *st, int count) {
 }
 
 StorageServerRef *nm_get_available_server(FileMeta *fm) {
-    // Return the first available server from the file's storage servers
-    // In a real implementation, this would check server health
+    // Prefer healthy servers by id order, otherwise fallback to first
+    if (!fm || !fm->storage_servers) return NULL;
+    // No direct access to health here; main.c provides a smarter helper. Fallback for now.
     return fm->storage_servers;
 }
 

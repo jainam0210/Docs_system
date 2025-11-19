@@ -5,15 +5,19 @@
 #include <stdlib.h>
 
 int split_sentences(const char *text, const char **out_sent_beg, size_t *out_sent_len, int max_sentences) {
+    // If max_sentences == 0, or output arrays are NULL, perform a counting-only pass.
     int count = 0;
     size_t i = 0; size_t start = 0; size_t len = strlen(text);
-    while (i < len && count < max_sentences) {
+    int store = (out_sent_beg != NULL && out_sent_len != NULL && max_sentences > 0);
+    while (i < len && (!store || count < max_sentences)) {
         char c = text[i];
         if (c == '.' || c == '!' || c == '?') {
             size_t end = i + 1;
             while (end < len && (text[end] == '\n' || isspace((unsigned char)text[end]))) end++;
-            out_sent_beg[count] = text + start;
-            out_sent_len[count] = (i + 1) - start;
+            if (store) {
+                out_sent_beg[count] = text + start;
+                out_sent_len[count] = (i + 1) - start;
+            }
             count++;
             start = end;
             i = end;
@@ -21,10 +25,11 @@ int split_sentences(const char *text, const char **out_sent_beg, size_t *out_sen
             i++;
         }
     }
-    if (start < len && count < max_sentences) {
-        // trailing without terminator considered a sentence
-        out_sent_beg[count] = text + start;
-        out_sent_len[count] = len - start;
+    if (start < len && (!store || count < max_sentences)) {
+        if (store) {
+            out_sent_beg[count] = text + start;
+            out_sent_len[count] = len - start;
+        }
         count++;
     }
     return count;

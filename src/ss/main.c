@@ -250,10 +250,21 @@ static void *client_thread(void *arg) {
             
             // Load current content and sentence count to validate sidx
             size_t len0; char *content = fu_read_all(fr->path, &len0); if (!content) content = strdup("");
-            const char *beg0[2048]; size_t sl0[2048];
-            int sc0 = split_sentences(content, beg0, sl0, 2048);
+            // Dynamic sentence split (remove fixed 2048 limit)
+            // First pass: count sentences
+            int provisional = split_sentences(content, NULL, NULL, 0);
+            if (provisional < 0) provisional = 0;
+            const char **beg0 = NULL; size_t *sl0 = NULL;
+            if (provisional > 0) {
+                beg0 = (const char**)malloc(sizeof(char*) * provisional);
+                sl0 = (size_t*)malloc(sizeof(size_t) * provisional);
+                int sc_tmp = split_sentences(content, beg0, sl0, provisional);
+                if (sc_tmp >= 0) provisional = sc_tmp; else provisional = 0;
+            }
+            int sc0 = provisional;
             if (sidx < 0 || sidx > sc0) {
                 free(content);
+                if (beg0) free(beg0); if (sl0) free(sl0);
                 proto_send_err(fd, ERR_RANGE, "Sentence index out of range.");
                 continue;
             }
@@ -311,12 +322,18 @@ static void *client_thread(void *arg) {
                     if (!content) content = strdup("");
                     
                     // Commit buffered edits in a single apply step
-                    const char *beg[2048]; size_t sl[2048];
-                    int sc = split_sentences(content, beg, sl, 2048);
+                    int sc_est = split_sentences(content, NULL, NULL, 0);
+                    const char **beg = NULL; size_t *sl = NULL; int sc = sc_est;
+                    if (sc_est > 0) {
+                        beg = (const char**)malloc(sizeof(char*) * sc_est);
+                        sl = (size_t*)malloc(sizeof(size_t) * sc_est);
+                        int sc_real = split_sentences(content, beg, sl, sc_est);
+                        if (sc_real >= 0) sc = sc_real; else sc = 0;
+                    }
 
                     // Extract base sentence from CURRENT file state
                     char *base = NULL;
-                    if (sidx >= 0 && sidx < sc) {
+                    if (sidx >= 0 && sidx < sc && beg && sl) {
                         base = (char*)malloc(sl[sidx]+1);
                         memcpy(base, beg[sidx], sl[sidx]); base[sl[sidx]]='\0';
                     } else {
@@ -371,21 +388,24 @@ static void *client_thread(void *arg) {
                     } else {
                         size_t newcap = strlen(content) + strlen(new_sent) + 64;
                         char *re = (char*)malloc(newcap); re[0]='\0';
-                        for (int i=0;i<sc;i++) {
-                            if (i==sidx) {
-                                strncat(re, new_sent, newcap - strlen(re) - 1);
-                            } else {
-                                size_t rem = newcap - strlen(re) - 1;
-                                size_t copy = sl[i] < rem ? sl[i] : rem;
-                                strncat(re, beg[i], copy);
+                        if (beg && sl) {
+                            for (int i=0;i<sc;i++) {
+                                if (i==sidx) {
+                                    strncat(re, new_sent, newcap - strlen(re) - 1);
+                                } else {
+                                    size_t rem = newcap - strlen(re) - 1;
+                                    size_t copy = sl[i] < rem ? sl[i] : rem;
+                                    strncat(re, beg[i], copy);
+                                }
+                                if (i < sc-1) strncat(re, " ", newcap - strlen(re) - 1);
                             }
-                            if (i < sc-1) strncat(re, " ", newcap - strlen(re) - 1);
                         }
                         free(content); content = re;
                     }
 
                     // cleanup
                     free(base);
+                    if (beg) free(beg); if (sl) free(sl);
                     for (int i=0;i<cnt;i++) free(edits[i].text);
                     free(edits);
 
@@ -402,6 +422,22 @@ static void *client_thread(void *arg) {
                              has_delimiter ? " (contains delimiters)" : "");
                     free(content);
                     
+                    // Notify NM of metadata (words/chars) to keep metadata fresh even if client fails before REFRESH
+                    {
+                        // Compute word count quickly on new content (re-read file content just saved)
+                        size_t ml; char *meta_text = fu_read_all(fr->path, &ml); if (!meta_text) meta_text = strdup("");
+                        size_t words = 0; int inw = 0; for (char *p = meta_text; *p; ++p) { if (*p > ' ' && *p <= '~') { if (!inw) { inw=1; words++; } } else inw=0; }
+                        int nfd = su_connect(G_NM_HOST, G_NM_PORT);
+                        if (nfd >= 0) {
+                            char notify[512]; snprintf(notify, sizeof(notify), "NOTIFY_WRITE %s %s %zu %zu", fname, user, words, ml);
+                            su_send_line(nfd, notify);
+                            // best-effort: read and ignore response
+                            char resp[PROTO_MAX_LINE]; su_recv_line(nfd, resp, sizeof(resp));
+                            su_close(nfd);
+                        }
+                        free(meta_text);
+                    }
+
                     if (has_delimiter) {
                         // Send OK with a note that file now has multiple sentences
                         su_send_line(fd, "OK File now contains sentence delimiters and may have new sentences");
@@ -410,15 +446,45 @@ static void *client_thread(void *arg) {
                     }
                     break;
                 }
-                // parse: <index> <text>
+                // parse: <index> <text> or continuation line when the first token isn't a pure integer
                 char *sp = strchr(edit, ' ');
-                if (!sp) continue;
+                bool is_pure_int = false;
+                if (sp) {
+                    is_pure_int = true;
+                    for (char *p = edit; p < sp; ++p) {
+                        if (!isdigit((unsigned char)*p) && !(p == edit && (*p == '+' || *p == '-'))) {
+                            is_pure_int = false;
+                            break;
+                        }
+                    }
+                }
+                if (!sp || !is_pure_int) {
+                    // Treat as continuation of the previous edit (for long inputs split across lines)
+                    if (cnt > 0) {
+                        size_t oldlen = strlen(edits[cnt-1].text);
+                        size_t addlen = strlen(edit);
+                        char *grown = (char*)realloc(edits[cnt-1].text, oldlen + 1 + addlen + 1);
+                        if (grown) {
+                            edits[cnt-1].text = grown;
+                            edits[cnt-1].text[oldlen] = ' ';
+                            memcpy(edits[cnt-1].text + oldlen + 1, edit, addlen);
+                            edits[cnt-1].text[oldlen + 1 + addlen] = '\0';
+                        }
+                    }
+                    continue;
+                }
                 *sp = '\0'; int widx = atoi(edit); const char *ins = sp + 1;
                 
                 // Spec requires: word index validation - negative or > word_count+1 should error
                 // Get current sentence word count for validation
-                const char *sent_beg[2048]; size_t sent_len[2048];
-                int sent_count = split_sentences(content, sent_beg, sent_len, 2048);
+                int sent_est = split_sentences(content, NULL, NULL, 0);
+                const char **sent_beg = NULL; size_t *sent_len = NULL; int sent_count = sent_est;
+                if (sent_est > 0) {
+                    sent_beg = (const char**)malloc(sizeof(char*) * sent_est);
+                    sent_len = (size_t*)malloc(sizeof(size_t) * sent_est);
+                    int sc_real = split_sentences(content, sent_beg, sent_len, sent_est);
+                    if (sc_real >= 0) sent_count = sc_real; else sent_count = 0;
+                }
                 
                 int max_word_idx = 0;
                 if (sidx >= 0 && sidx < sent_count) {
@@ -442,6 +508,7 @@ static void *client_thread(void *arg) {
                     for (int i=0;i<cnt;i++) free(edits[i].text);
                     free(edits);
                     free(content);
+                    if (sent_beg) free(sent_beg); if (sent_len) free(sent_len);
                     proto_send_err(fd, ERR_RANGE, "Word index out of range");
                     goto write_done;
                 }
@@ -455,12 +522,14 @@ static void *client_thread(void *arg) {
                     increasing = 0;
                 }
                 last_idx_seen = widx;
+                if (sent_beg) free(sent_beg); if (sent_len) free(sent_len);
             }
             write_done:; // Label for error cleanup
         } else if (strcmp(tok[0], "UNDO") == 0) {
             if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
             FileRec *fr = ss_get_file(G_ST, tok[1]);
             if (!fr) { proto_send_err(fd, ERR_NOT_FOUND, "No file"); continue; }
+            if (is_file_locked(fr)) { proto_send_err(fd, ERR_LOCKED, "Write in progress"); continue; }
             
             // Pop the most recent flashcard from the undo stack
             char undo_user[128];
@@ -498,6 +567,36 @@ static void *client_thread(void *arg) {
             su_send_line(fd, ".");
             free(data);
         } else {
+            // Handle replication sync from NM
+            if (strcmp(tok[0], "SYNC_FILE") == 0) {
+                if (tc < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
+                const char *fname = tok[1];
+                FileRec *fr = ss_get_or_create_file(G_ST, fname);
+                // Stream to a temporary file to avoid buffering and ensure atomicity
+                char tmppath[1024]; snprintf(tmppath, sizeof(tmppath), "%s.sync.tmp", fr->path);
+                FILE *f = fopen(tmppath, "w");
+                if (!f) { proto_send_err(fd, ERR_INTERNAL, "Open temp fail"); continue; }
+                size_t wlen = 0;
+                char sync_line[PROTO_MAX_LINE];
+                while (1) {
+                    ssize_t sn = su_recv_line(fd, sync_line, sizeof(sync_line));
+                    if (sn <= 0) { fclose(f); unlink(tmppath); proto_send_err(fd, ERR_INTERNAL, "Sync read fail"); goto after_sync; }
+                    if (strcmp(sync_line, ".") == 0) break;
+                    size_t l = strlen(sync_line);
+                    if (fwrite(sync_line, 1, l, f) != l) { fclose(f); unlink(tmppath); proto_send_err(fd, ERR_INTERNAL, "Write temp fail"); goto after_sync; }
+                    if (fputc('\n', f) == EOF) { fclose(f); unlink(tmppath); proto_send_err(fd, ERR_INTERNAL, "Write temp fail"); goto after_sync; }
+                    wlen += l + 1;
+                }
+                fclose(f);
+                // Replace the original file atomically
+                if (rename(tmppath, fr->path) != 0) {
+                    unlink(tmppath); proto_send_err(fd, ERR_INTERNAL, "Rename fail"); goto after_sync; 
+                }
+                log_info("SYNC_FILE %s from %s:%u -> %zu bytes", fname, ci->ip, ci->port, wlen);
+                proto_send_ok(fd); su_send_line(fd, ".");
+            after_sync:
+                continue;
+            }
             proto_send_err(fd, ERR_BAD_REQUEST, "Unknown");
         }
     }

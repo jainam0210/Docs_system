@@ -20,6 +20,8 @@ static void free_filemeta(void *p) {
     FileMeta *f = (FileMeta*)p;
     Access *a = f->acl;
     while (a) { Access *n = a->next; free(a->user); free(a); a = n; }
+    SentenceLock *lock = f->locks;
+    while (lock) { SentenceLock *n = lock->next; free(lock); lock = n; }
     free(f->name);
     free(f->owner);
     if (f->last_accessor) { free(f->last_accessor); f->last_accessor = NULL; }
@@ -270,6 +272,7 @@ FileMeta *nm_create_file(NMState *st, const char *name, const char *owner) {
     fm->name = strdup(name);
     fm->owner = strdup(owner);
     fm->created = fm->modified = fm->last_access = time(NULL);
+    fm->locks = NULL; // Initialize centralized locks
     
     // Pick 3 storage servers for this file
     fm->storage_servers = nm_pick_storage_servers(st, 3);
@@ -530,4 +533,86 @@ UserSession *nm_get_active_users(NMState *st) {
 
 UserSession *nm_get_all_users(NMState *st) {
     return st ? st->all_users : NULL;
+}
+
+// Centralized sentence locking (NM-level) - caller must hold state_mutex
+bool nm_is_sentence_locked(FileMeta *fm, int sentence_idx, const char *user) {
+    if (!fm) return false;
+    for (SentenceLock *lock = fm->locks; lock; lock = lock->next) {
+        if (lock->sentence_idx == sentence_idx) {
+            // Locked - check if by same user
+            return strcmp(lock->user, user) != 0; // TRUE if different user
+        }
+    }
+    return false; // Not locked
+}
+
+bool nm_lock_sentence(FileMeta *fm, int sentence_idx, const char *user) {
+    if (!fm) return false;
+    
+    // Check if already locked by someone else
+    for (SentenceLock *lock = fm->locks; lock; lock = lock->next) {
+        if (lock->sentence_idx == sentence_idx) {
+            if (strcmp(lock->user, user) == 0) {
+                return true; // Already locked by same user - allow
+            }
+            return false; // Locked by different user
+        }
+    }
+    
+    // Not locked - acquire lock
+    SentenceLock *new_lock = (SentenceLock*)malloc(sizeof(SentenceLock));
+    new_lock->sentence_idx = sentence_idx;
+    snprintf(new_lock->user, sizeof(new_lock->user), "%s", user);
+    new_lock->lock_time = time(NULL);
+    new_lock->next = fm->locks;
+    fm->locks = new_lock;
+    
+    log_info("NM LOCK ACQUIRED: file=%s sentence=%d user=%s", fm->name, sentence_idx, user);
+    return true;
+}
+
+void nm_unlock_sentence(FileMeta *fm, int sentence_idx, const char *user) {
+    if (!fm) return;
+    
+    SentenceLock *prev = NULL;
+    SentenceLock *curr = fm->locks;
+    while (curr) {
+        if (curr->sentence_idx == sentence_idx && strcmp(curr->user, user) == 0) {
+            if (prev) {
+                prev->next = curr->next;
+            } else {
+                fm->locks = curr->next;
+            }
+            log_info("NM LOCK RELEASED: file=%s sentence=%d user=%s", fm->name, sentence_idx, user);
+            free(curr);
+            return;
+        }
+        prev = curr;
+        curr = curr->next;
+    }
+}
+
+void nm_unlock_all_sentences(FileMeta *fm, const char *user) {
+    if (!fm) return;
+    
+    SentenceLock *prev = NULL;
+    SentenceLock *curr = fm->locks;
+    while (curr) {
+        if (strcmp(curr->user, user) == 0) {
+            SentenceLock *to_free = curr;
+            curr = curr->next;
+            if (prev) {
+                prev->next = curr;
+            } else {
+                fm->locks = curr;
+            }
+            log_info("NM LOCK RELEASED (cleanup): file=%s sentence=%d user=%s", 
+                     fm->name, to_free->sentence_idx, user);
+            free(to_free);
+        } else {
+            prev = curr;
+            curr = curr->next;
+        }
+    }
 }

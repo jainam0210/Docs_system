@@ -108,7 +108,11 @@ bin/ss 127.0.0.1 5000 6002 ss_data_3
 ```bash
 bin/client 127.0.0.1 5000
 ```
-
+**Terminal 6 - Storage Server 4:**
+```bash
+mkdir -p ss_data_4/files ss_data_4/prev
+bin/ss 127.0.0.1 5000 6003 ss_data_4
+```
 ---
 
 ### Automated Testing

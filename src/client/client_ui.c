@@ -235,7 +235,7 @@ int run_client(const char *nm_host, unsigned short nm_port) {
                         fprintf(stderr, COLOR_RED "✗ Write failed" COLOR_RESET "\n");
                     }
                     su_close(ss_fd);
-                    char refresh[PROTO_MAX_LINE]; snprintf(refresh, sizeof(refresh), "REFRESH %s WRITE %s", fname, username);
+                    char refresh[PROTO_MAX_LINE]; snprintf(refresh, sizeof(refresh), "REFRESH %s WRITE %s %d", fname, username, sentence_index);
                     su_send_line(fd, refresh); read_and_print_response(fd);
                 } else {
                     fprintf(stderr, COLOR_RED "✗ Unable to start write session" COLOR_RESET "\n");

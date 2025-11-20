@@ -26,25 +26,13 @@ static uint16_t G_SS_PORT = 0;
 static pthread_mutex_t G_LOCK_MUTEX = PTHREAD_MUTEX_INITIALIZER;
 
 // Helper functions for sentence-level locking
-static bool is_sentence_locked(FileRec *fr, int sentence_idx, const char *user) {
-    pthread_mutex_lock(&G_LOCK_MUTEX);
-    for (SentenceLock *lock = fr->locks; lock; lock = lock->next) {
-        if (lock->sentence_idx == sentence_idx) {
-            // Sentence is locked - check if it's by the same user
-            bool same_user = (strcmp(lock->user, user) == 0);
-            pthread_mutex_unlock(&G_LOCK_MUTEX);
-            return !same_user;  // Locked by different user = true, same user = false
-        }
-    }
-    pthread_mutex_unlock(&G_LOCK_MUTEX);
-    return false;  // Not locked
-}
-
 static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user, int owner_fd) {
     pthread_mutex_lock(&G_LOCK_MUTEX);
     // Check if already locked by someone else
     for (SentenceLock *lock = fr->locks; lock; lock = lock->next) {
         if (lock->sentence_idx == sentence_idx && strcmp(lock->user, user) != 0) {
+            log_info("LOCK ACQUIRE FAILED: sentence %d already locked by '%s', user '%s' denied", 
+                     sentence_idx, lock->user, user);
             pthread_mutex_unlock(&G_LOCK_MUTEX);
             return false;  // Already locked by different user
         }
@@ -56,6 +44,7 @@ static bool lock_sentence(FileRec *fr, int sentence_idx, const char *user, int o
     new_lock->owner_fd = owner_fd;
     new_lock->next = fr->locks;
     fr->locks = new_lock;
+    log_info("LOCK ACQUIRED: sentence %d locked by '%s' (fd=%d)", sentence_idx, user, owner_fd);
     pthread_mutex_unlock(&G_LOCK_MUTEX);
     return true;
 }
@@ -242,12 +231,6 @@ static void *client_thread(void *arg) {
             const char *fname = tok[1]; int sidx = atoi(tok[2]); const char *user = tok[3];
             FileRec *fr = ss_get_or_create_file(G_ST, fname);
             
-            // Check if this specific sentence is locked by someone else
-            if (is_sentence_locked(fr, sidx, user)) {
-                proto_send_err(fd, ERR_LOCKED, "Sentence locked by another user");
-                continue;
-            }
-            
             // Load current content and sentence count to validate sidx
             size_t len0; char *content = fu_read_all(fr->path, &len0); if (!content) content = strdup("");
             // Dynamic sentence split (remove fixed 2048 limit)
@@ -269,10 +252,11 @@ static void *client_thread(void *arg) {
                 continue;
             }
             
-            // Lock this specific sentence
+            // Lock this specific sentence (atomic check-and-lock)
             if (!lock_sentence(fr, sidx, user, fd)) {
                 free(content);
-                proto_send_err(fd, ERR_LOCKED, "Failed to acquire lock");
+                if (beg0) free(beg0); if (sl0) free(sl0);
+                proto_send_err(fd, ERR_LOCKED, "Sentence locked by another user");
                 continue;
             }
             

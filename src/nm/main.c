@@ -139,6 +139,23 @@ static int ss_send_to_all(FileMeta *fm, const char *request, char **out_text) {
     return (success_count > 0) ? 0 : -1;
 }
 
+// Get PRIMARY storage server for writes (always first healthy server)
+static StorageServerRef *get_primary_server(FileMeta *fm) {
+    if (!fm || !fm->storage_servers) return NULL;
+    pthread_mutex_lock(&G_ST->state_mutex);
+    for (StorageServerRef *ssr = fm->storage_servers; ssr; ssr = ssr->next) {
+        for (StorageServer *s = G_ST->ss_list; s; s = s->next) {
+            if (s->id == ssr->id && s->healthy) {
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                return ssr; // Return FIRST healthy server
+            }
+        }
+    }
+    pthread_mutex_unlock(&G_ST->state_mutex);
+    // Fallback: return first server even if health unknown
+    return fm->storage_servers;
+}
+
 static StorageServerRef *get_available_server(FileMeta *fm) {
     if (!fm || !fm->storage_servers) return NULL;
     // Collect healthy candidates
@@ -451,13 +468,31 @@ static void handle_client(int fd) {
             pthread_mutex_unlock(&G_ST->state_mutex);
             proto_send_text_block(fd, "Access removed successfully!");
         } else if (strcmp(tokens[0], "WRITE") == 0) {
-            // Provide connection info for direct WRITE session.
+            // Provide connection info for direct WRITE session with centralized locking.
             if (tc < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: WRITE <file> <sentence_index>"); continue; }
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
-            StorageServerRef *ssr = get_available_server(fm);
-            if (!ssr) { proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
+            
+            // Centralized lock acquisition (NM-level) - single atomic check-and-lock
+            int sentence_idx = atoi(tokens[2]);
+            pthread_mutex_lock(&G_ST->state_mutex);
+            if (!nm_lock_sentence(fm, sentence_idx, username)) {
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                proto_send_err(fd, ERR_LOCKED, "Sentence locked by another user");
+                continue;
+            }
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            
+            StorageServerRef *ssr = get_primary_server(fm); // Always use primary for WRITE
+            if (!ssr) {
+                // Release lock if can't get server
+                pthread_mutex_lock(&G_ST->state_mutex);
+                nm_unlock_sentence(fm, sentence_idx, username);
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                proto_send_err(fd, ERR_INTERNAL, "No storage server");
+                continue;
+            }
             proto_send_ok(fd);
             char info[256];
             snprintf(info, sizeof(info), "CONNECT %s %u %s %s", ssr->host, ssr->port, fm->name, tokens[2]);
@@ -468,7 +503,7 @@ static void handle_client(int fd) {
             FileMeta *fm = nm_get_file(G_ST, tokens[1]);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
             if (!nm_user_has_write(fm, username)) { proto_send_err(fd, ERR_FORBIDDEN, "No write access"); continue; }
-            StorageServerRef *ssr = get_available_server(fm);
+            StorageServerRef *ssr = get_primary_server(fm); // Always use primary for UNDO
             if (!ssr) { proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
             // Return endpoint for client to perform UNDO directly
             proto_send_ok(fd);
@@ -503,11 +538,19 @@ static void handle_client(int fd) {
             proto_send_text_block(fd, out);
             free(out);
         } else if (strcmp(tokens[0], "REFRESH") == 0) {
-            // REFRESH <file> <mode> <user>
-            if (tc < 4) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: REFRESH <file> <mode> <user>"); continue; }
+            // REFRESH <file> <mode> <user> [sentence_idx]
+            if (tc < 4) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: REFRESH <file> <mode> <user> [sentence_idx]"); continue; }
             const char *fname = tokens[1]; const char *mode = tokens[2]; const char *actor = tokens[3];
+            int sentence_idx = (tc >= 5) ? atoi(tokens[4]) : -1;
             FileMeta *fm = nm_get_file(G_ST, fname);
             if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
+            
+            // Release NM-level lock if this is after a WRITE operation
+            if (strcmp(mode, "WRITE") == 0 && sentence_idx >= 0) {
+                pthread_mutex_lock(&G_ST->state_mutex);
+                nm_unlock_sentence(fm, sentence_idx, actor);
+                pthread_mutex_unlock(&G_ST->state_mutex);
+            }
             // Pick a source server and open a READ stream
             StorageServerRef *source = get_available_server(fm);
             if (!source) { proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
@@ -587,10 +630,36 @@ static void handle_client(int fd) {
             }
             nm_log_event("NM", "REFRESH", actor, fm->name, replicas_buf, "OK", dur);
             proto_send_text_block(fd, "Refresh OK");
+        } else if (strcmp(tokens[0], "UNLOCK") == 0) {
+            // UNLOCK <file> <sentence_idx> - release NM-level lock (used on client disconnect/error)
+            if (tc < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: UNLOCK <file> <sentence_idx>"); continue; }
+            const char *fname = tokens[1];
+            int sentence_idx = atoi(tokens[2]);
+            FileMeta *fm = nm_get_file(G_ST, fname);
+            if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
+            pthread_mutex_lock(&G_ST->state_mutex);
+            nm_unlock_sentence(fm, sentence_idx, username);
+            pthread_mutex_unlock(&G_ST->state_mutex);
+            proto_send_ok(fd);
+            su_send_line(fd, ".");
+            continue;
         } else {
             proto_send_err(fd, ERR_BAD_REQUEST, "Unknown command");
         }
     }
+    
+    // Client disconnected - release all locks held by this user
+    pthread_mutex_lock(&G_ST->state_mutex);
+    for (size_t i = 0; i < G_ST->files->nbuckets; ++i) {
+        HMEntry *e = G_ST->files->buckets[i];
+        while (e) {
+            FileMeta *fm = (FileMeta*)e->value;
+            nm_unlock_all_sentences(fm, username);
+            e = e->next;
+        }
+    }
+    pthread_mutex_unlock(&G_ST->state_mutex);
+    
     su_close(fd);
 }
 
@@ -852,6 +921,44 @@ static void *conn_thread(void *arg) {
                     while (e) { su_send_line(fd, e->key); e = e->next; }
                 }
                 su_send_line(fd, ".");
+                continue;
+            } else if (strcmp(tokens[0], "USERS") == 0) {
+                proto_send_ok(fd);
+                pthread_mutex_lock(&G_ST->state_mutex);
+                su_send_line(fd, "=== ACTIVE USERS ===");
+                UserSession *active = nm_get_active_users(G_ST);
+                if (!active) {
+                    su_send_line(fd, "No active users");
+                } else {
+                    while (active) {
+                        char time_str[64];
+                        struct tm *tm_info = localtime(&active->login_time);
+                        strftime(time_str, sizeof(time_str), "%Y-%m-%d %H:%M:%S", tm_info);
+                        char user_info[256];
+                        snprintf(user_info, sizeof(user_info), "[ACTIVE] %s (logged in: %s)", active->username, time_str);
+                        su_send_line(fd, user_info);
+                        active = active->next;
+                    }
+                }
+                su_send_line(fd, "");
+                su_send_line(fd, "=== ALL REGISTERED USERS ===");
+                UserSession *all_users = nm_get_all_users(G_ST);
+                if (!all_users) {
+                    su_send_line(fd, "No users registered");
+                } else {
+                    while (all_users) {
+                        char last_seen[64];
+                        struct tm *tm_info = localtime(&all_users->last_activity);
+                        strftime(last_seen, sizeof(last_seen), "%Y-%m-%d %H:%M:%S", tm_info);
+                        char user_info[256];
+                        snprintf(user_info, sizeof(user_info), "[%s] %s (last seen: %s)", all_users->is_active ? "ACTIVE" : "OFFLINE", all_users->username, last_seen);
+                        su_send_line(fd, user_info);
+                        all_users = all_users->next;
+                    }
+                }
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                su_send_line(fd, ".");
+                continue;
             } else if (strcmp(tokens[0], "VIEW") == 0) {
                 int all = 0, detailed = 0;
                 for (int i = 1; i < tc2; ++i) {
@@ -887,6 +994,7 @@ static void *conn_thread(void *arg) {
                 }
                 if (detailed) su_send_line(fd, "---------------------------------------------------------");
                 su_send_line(fd, ".");
+                continue;
             } else if (strcmp(tokens[0], "CREATE") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 if (strlen(tokens[1]) > 255) { proto_send_err(fd, ERR_BAD_REQUEST, "Filename too long"); continue; }
@@ -938,6 +1046,7 @@ static void *conn_thread(void *arg) {
                     proto_send_text_block(fd, text);
                     free(text);
                 } else proto_send_err(fd, ERR_INTERNAL, "SS error");
+                continue;
             } else if (strcmp(tokens[0], "DELETE") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -963,6 +1072,7 @@ static void *conn_thread(void *arg) {
                     } else proto_send_err(fd, ERR_INTERNAL, "SS error");
                 }
                 free(errtxt);
+                continue;
             } else if (strcmp(tokens[0], "INFO") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -979,6 +1089,7 @@ static void *conn_thread(void *arg) {
                 su_send_line(fd, "Access:");
                 for (Access *a = fm->acl; a; a = a->next) { snprintf(b, sizeof(b), "  %s (%s)", a->user, a->can_write?"RW":"R"); su_send_line(fd, b); }
                 su_send_line(fd, ".");
+                continue;
             } else if (strcmp(tokens[0], "ADDACCESS") == 0) {
                 if (tc2 < 4) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: ADDACCESS -R|-W <file> <user>"); continue; }
                 bool write = strcmp(tokens[1], "-W") == 0;
@@ -1007,6 +1118,7 @@ static void *conn_thread(void *arg) {
                     pthread_mutex_unlock(&G_ST->state_mutex);
                     proto_send_text_block(fd, "Access granted successfully!");
                 }
+                continue;
             } else if (strcmp(tokens[0], "REMACCESS") == 0) {
                 if (tc2 < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: REMACCESS <file> <user>"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -1019,6 +1131,7 @@ static void *conn_thread(void *arg) {
                 nm_state_save(G_ST);
                 pthread_mutex_unlock(&G_ST->state_mutex);
                 proto_send_text_block(fd, "Access removed successfully!");
+                continue;
             } else if (strcmp(tokens[0], "WRITE") == 0) {
                 if (tc2 < 3) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: WRITE <file> <sentence_index>"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -1046,10 +1159,69 @@ static void *conn_thread(void *arg) {
                         ssize_t r = su_recv_line(fdss, resp2, sizeof(resp2));
                         su_close(fdss);
                         if (r > 0 && strncmp(resp2, "OK", 2) == 0) {
-                            // Update stats with fresh content
-                            char req2[PROTO_MAX_LINE]; snprintf(req2, sizeof(req2), "READ %s", fm->name);
-                            char *txt2 = NULL; int rc2 = ss_send_to_all(fm, req2, &txt2);
-                            if (rc2 == 0 && txt2) { pthread_mutex_lock(&G_ST->state_mutex); update_stats_from_text(fm, txt2, username); nm_state_save(G_ST); pthread_mutex_unlock(&G_ST->state_mutex); free(txt2); }
+                            // CRITICAL: Synchronize content to ALL replicas after write
+                            // Read content from the primary server we just wrote to
+                            int sync_fd = su_connect(server->host, server->port);
+                            if (sync_fd >= 0) {
+                                char read_req[PROTO_MAX_LINE]; snprintf(read_req, sizeof(read_req), "READ %s", fm->name);
+                                su_send_line(sync_fd, read_req);
+                                char sync_resp[PROTO_MAX_LINE];
+                                if (su_recv_line(sync_fd, sync_resp, sizeof(sync_resp)) > 0 && strncmp(sync_resp, "OK", 2) == 0) {
+                                    // Connect to all OTHER replicas and sync content
+                                    typedef struct { int fd; const char *host; uint16_t port; } SyncDest;
+                                    SyncDest sync_dests[32]; int sync_count = 0;
+                                    for (StorageServerRef *ssr = fm->storage_servers; ssr && sync_count < 32; ssr = ssr->next) {
+                                        if (ssr == server) continue; // Skip the primary we just wrote to
+                                        int dest_fd = su_connect(ssr->host, ssr->port);
+                                        if (dest_fd < 0) continue;
+                                        char sync_cmd[PROTO_MAX_LINE]; snprintf(sync_cmd, sizeof(sync_cmd), "SYNC_FILE %s", fm->name);
+                                        if (su_send_line(dest_fd, sync_cmd) < 0) { su_close(dest_fd); continue; }
+                                        sync_dests[sync_count].fd = dest_fd; sync_dests[sync_count].host = ssr->host; sync_dests[sync_count].port = ssr->port; sync_count++;
+                                    }
+                                    // Stream content from primary to all replicas
+                                    size_t w_count = 0, c_count = 0; int in_w = 0;
+                                    char content_line[PROTO_MAX_LINE];
+                                    while (1) {
+                                        ssize_t ln = su_recv_line(sync_fd, content_line, sizeof(content_line));
+                                        if (ln <= 0) break;
+                                        if (strcmp(content_line, ".") == 0) {
+                                            for (int i = 0; i < sync_count; ++i) {
+                                                su_send_line(sync_dests[i].fd, ".");
+                                                char ack[PROTO_MAX_LINE];
+                                                if (su_recv_line(sync_dests[i].fd, ack, sizeof(ack)) > 0) {
+                                                    su_recv_line(sync_dests[i].fd, ack, sizeof(ack)); // drain trailing '.'
+                                                }
+                                                su_close(sync_dests[i].fd);
+                                            }
+                                            break;
+                                        }
+                                        // Forward to all replicas
+                                        for (int i = 0; i < sync_count; ++i) su_send_line(sync_dests[i].fd, content_line);
+                                        // Update stats
+                                        for (char *p = content_line; *p; ++p) {
+                                            if (*p > ' ' && *p <= '~') { if (!in_w) { in_w = 1; w_count++; } }
+                                            else { in_w = 0; }
+                                            c_count++;
+                                        }
+                                        c_count++; in_w = 0; // newline
+                                    }
+                                    su_close(sync_fd);
+                                    // Update metadata
+                                    pthread_mutex_lock(&G_ST->state_mutex);
+                                    fm->chars = c_count;
+                                    fm->words = w_count;
+                                    fm->last_access = time(NULL);
+                                    free(fm->last_accessor); fm->last_accessor = strdup(username);
+                                    update_last_modified(fm);
+                                    if (strcmp(fm->owner, "unknown") == 0) {
+                                        free(fm->owner); fm->owner = strdup(username);
+                                    }
+                                    nm_state_save(G_ST);
+                                    pthread_mutex_unlock(&G_ST->state_mutex);
+                                } else {
+                                    su_close(sync_fd);
+                                }
+                            }
                             proto_send_text_block(fd, "Write successful");
                         }
                         else if (r > 0 && strncmp(resp2, "ERR", 3) == 0) proto_send_err(fd, ERR_RANGE, resp2 + 4);
@@ -1057,6 +1229,73 @@ static void *conn_thread(void *arg) {
                         break;
                     }
                 }
+                continue;
+            } else if (strcmp(tokens[0], "REFRESH") == 0) {
+                // REFRESH <file> <mode> <user>
+                if (tc2 < 4) { proto_send_err(fd, ERR_BAD_REQUEST, "Usage: REFRESH <file> <mode> <user>"); continue; }
+                const char *fname = tokens[1]; const char *mode = tokens[2]; const char *actor = tokens[3];
+                FileMeta *fm = nm_get_file(G_ST, fname);
+                if (!fm) { proto_send_err(fd, ERR_NOT_FOUND, "No such file"); continue; }
+                StorageServerRef *source = get_available_server(fm);
+                if (!source) { proto_send_err(fd, ERR_INTERNAL, "No storage server"); continue; }
+                int sfd = su_connect(source->host, source->port);
+                if (sfd < 0) { proto_send_err(fd, ERR_INTERNAL, "Source connect failed"); continue; }
+                char req[PROTO_MAX_LINE]; snprintf(req, sizeof(req), "READ %s", fm->name);
+                if (su_send_line(sfd, req) < 0) { su_close(sfd); proto_send_err(fd, ERR_INTERNAL, "Source send failed"); continue; }
+                char r0[PROTO_MAX_LINE];
+                if (su_recv_line(sfd, r0, sizeof(r0)) <= 0 || strncmp(r0, "OK", 2) != 0) {
+                    su_close(sfd);
+                    proto_send_err(fd, ERR_INTERNAL, "Source read failed");
+                    continue;
+                }
+                typedef struct { int fd; const char *host; uint16_t port; } Dest;
+                Dest dests[32]; int nd = 0;
+                for (StorageServerRef *ssr = fm->storage_servers; ssr && nd < 32; ssr = ssr->next) {
+                    if (ssr == source) continue;
+                    int cfd = su_connect(ssr->host, ssr->port);
+                    if (cfd < 0) continue;
+                    char sync_cmd[PROTO_MAX_LINE]; snprintf(sync_cmd, sizeof(sync_cmd), "SYNC_FILE %s", fm->name);
+                    if (su_send_line(cfd, sync_cmd) < 0) { su_close(cfd); continue; }
+                    dests[nd].fd = cfd; dests[nd].host = ssr->host; dests[nd].port = ssr->port; nd++;
+                }
+                size_t total_chars = 0, total_words = 0; int in_word = 0;
+                char linebuf[PROTO_MAX_LINE];
+                while (1) {
+                    ssize_t rn = su_recv_line(sfd, linebuf, sizeof(linebuf));
+                    if (rn <= 0) { break; }
+                    if (strcmp(linebuf, ".") == 0) {
+                        for (int i = 0; i < nd; ++i) {
+                            su_send_line(dests[i].fd, ".");
+                            char okb[PROTO_MAX_LINE];
+                            if (su_recv_line(dests[i].fd, okb, sizeof(okb)) > 0) {
+                                su_recv_line(dests[i].fd, okb, sizeof(okb));
+                            }
+                            su_close(dests[i].fd);
+                        }
+                        break;
+                    }
+                    for (int i = 0; i < nd; ++i) su_send_line(dests[i].fd, linebuf);
+                    for (char *p = linebuf; *p; ++p) {
+                        if (*p > ' ' && *p <= '~') { if (!in_word) { in_word = 1; total_words++; } }
+                        else { in_word = 0; }
+                        total_chars++;
+                    }
+                    total_chars++; in_word = 0;
+                }
+                su_close(sfd);
+                pthread_mutex_lock(&G_ST->state_mutex);
+                fm->chars = total_chars;
+                fm->words = total_words;
+                fm->last_access = time(NULL);
+                free(fm->last_accessor); fm->last_accessor = strdup(actor);
+                if ((strcmp(mode, "WRITE") == 0) || (strcmp(mode, "UNDO") == 0)) update_last_modified(fm);
+                if (strcmp(fm->owner, "unknown") == 0 && strcmp(mode, "WRITE") == 0) {
+                    free(fm->owner); fm->owner = strdup(actor);
+                }
+                nm_state_save(G_ST);
+                pthread_mutex_unlock(&G_ST->state_mutex);
+                proto_send_text_block(fd, "Refresh OK");
+                continue;
             } else if (strcmp(tokens[0], "UNDO") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -1068,6 +1307,7 @@ static void *conn_thread(void *arg) {
                 char out[256]; snprintf(out, sizeof(out), "CONNECT %s %u %s", server->host, server->port, fm->name);
                 su_send_line(fd, out);
                 su_send_line(fd, ".");
+                continue;
             } else if (strcmp(tokens[0], "STREAM") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -1094,6 +1334,7 @@ static void *conn_thread(void *arg) {
                 free(fm->last_accessor); fm->last_accessor = strdup(username);
                 nm_state_save(G_ST);
                 pthread_mutex_unlock(&G_ST->state_mutex);
+                continue;
             } else if (strcmp(tokens[0], "EXEC") == 0) {
                 if (tc2 < 2) { proto_send_err(fd, ERR_BAD_REQUEST, "Missing filename"); continue; }
                 FileMeta *fm = nm_get_file(G_ST, tokens[1]);
@@ -1108,6 +1349,7 @@ static void *conn_thread(void *arg) {
                 if (!out) { proto_send_err(fd, ERR_INTERNAL, "Exec failed"); continue; }
                 proto_send_text_block(fd, out);
                 free(out);
+                continue;
             } else if (strcmp(tokens[0], "STATUS") == 0) {
                 proto_send_ok(fd);
                 pthread_mutex_lock(&G_ST->state_mutex);
@@ -1122,6 +1364,7 @@ static void *conn_thread(void *arg) {
                 }
                 pthread_mutex_unlock(&G_ST->state_mutex);
                 su_send_line(fd, ".");
+                continue;
             } else {
                 proto_send_err(fd, ERR_BAD_REQUEST, "Unknown command");
             }

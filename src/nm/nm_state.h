@@ -20,6 +20,14 @@ typedef struct StorageServerRef {
     struct StorageServerRef *next;
 } StorageServerRef;
 
+// Centralized sentence lock (managed by NM)
+typedef struct SentenceLock {
+    int sentence_idx;
+    char user[128];
+    time_t lock_time;
+    struct SentenceLock *next;
+} SentenceLock;
+
 typedef struct FileMeta {
     char *name;
     char *owner;
@@ -31,6 +39,7 @@ typedef struct FileMeta {
     char *last_accessor;
     StorageServerRef *storage_servers; // List of 3 storage servers for this file
     Access *acl;
+    SentenceLock *locks; // Centralized sentence locks (NM-level)
 } FileMeta;
 
 typedef struct StorageServer {
@@ -78,6 +87,12 @@ bool nm_user_has_read(FileMeta *fm, const char *user);
 bool nm_user_has_write(FileMeta *fm, const char *user);
 void nm_acl_grant(FileMeta *fm, const char *user, bool write);
 void nm_acl_revoke(FileMeta *fm, const char *user);
+
+// Centralized sentence locking functions (NM-level, must hold state_mutex)
+bool nm_is_sentence_locked(FileMeta *fm, int sentence_idx, const char *user);
+bool nm_lock_sentence(FileMeta *fm, int sentence_idx, const char *user);
+void nm_unlock_sentence(FileMeta *fm, int sentence_idx, const char *user);
+void nm_unlock_all_sentences(FileMeta *fm, const char *user);
 
 void nm_register_user(NMState *st, const char *user);
 bool nm_user_exists(NMState *st, const char *user);

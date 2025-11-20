@@ -43,7 +43,6 @@ make
 ✅ **Concurrent Editing** - Per-sentence locking for safe collaboration  
 ✅ **Advanced Operations** - EXEC (shell), STREAM (word-by-word), UNDO  
 ✅ **Network Ready** - Works on localhost AND across network  
-✅ **Comprehensive Testing** - 100% test pass rate (45/45 tests)  
 ✅ **Full Documentation** - 6 detailed guides
 
 ## Documentation
@@ -106,85 +105,7 @@ Computer E (.104): Client 2
 
 **See:** `NETWORK_DEPLOYMENT.md` for complete setup guide
 
-## Testing
-
-```bash
-# Run comprehensive test suite
-./tests/comprehensive_tests.sh
-
-# Expected: 45 PASS, 0 FAIL, 2 SKIP, 100% success
-```
-
-## Key Features Beyond Requirements
-
-1. **EXEC Command** - Execute shell scripts remotely
-2. **STREAM Command** - Word-by-word content streaming
-3. **UNDO** - One-step version rollback
-4. **Auto-Reconnect** - Client resilience
-5. **Delimiter Validation** - Concurrent editing safety
-6. **Per-Sentence Locking** - Fine-grained concurrency
-7. **User Validation** - ACL integrity checks
-8. **Comprehensive Testing** - 100% automated coverage
-
-## Known Limitations
-
-1. **EXEC File Creation** - Files created via shell redirects not auto-registered
-2. **No Authentication** - Trust-based (no passwords)
-3. **No Encryption** - Plain text transmission
-4. **No Replication** - Single copy per file
-5. **Delimiter Restriction** - Cannot use `.!?` in WRITE operations
-
 **See:** `SYSTEM_FEATURES.md` for complete limitations and future improvements
-
-## Performance
-
-| Operation | Latency |
-|-----------|---------|
-| CREATE | < 100ms |
-| READ | < 50ms |
-| WRITE | < 150ms |
-| DELETE | < 100ms |
-
-**Network:** +5-10ms same subnet, +10-50ms cross-subnet
-
-**Scalability:** 100+ concurrent clients, 10,000+ files tested
-
-## Security
-
-**✅ Implemented:**
-- Access control (ACL)
-- Permission validation
-- Owner-only deletion
-- Operation logging
-
-**❌ Not Implemented:**
-- Authentication (no passwords)
-- Encryption (plain text)
-- EXEC sandboxing
-- Rate limiting
-
-**Recommendation:** Use on trusted networks only. Do NOT expose to public internet.
-
-## Use Cases
-
-✅ **Suitable For:**
-- Educational demonstrations
-- Small team collaboration (5-20 users)
-- Trusted private networks
-- Development and testing
-
-❌ **Not Suitable For:**
-- Public internet deployment
-- Mission-critical data
-- High-security requirements
-- Large scale (1000+ users)
-
-## Build Requirements
-
-- OS: Linux
-- Compiler: GCC
-- Make: GNU Make
-- Network: TCP/IP
 
 ## Project Structure
 
@@ -199,21 +120,9 @@ tests/            # Test suites
 docs/             # Documentation
 ```
 
-## Contributing
-
 See individual documentation files for technical details:
 - Architecture: `SYSTEM_FEATURES.md`
 - Operations: `RUNBOOK.md`
 - Network Setup: `NETWORK_DEPLOYMENT.md`
-- Testing: `TEST_RESULTS.md`
 
-## License
-
-Educational project - CS3 Operating Systems & Networks, Monsoon 2025
-
----
-
-**Status:** ✅ Production Ready for Trusted Networks  
-**Version:** 1.0  
-**Last Updated:** November 12, 2025
-
+## Contributors- Jainam Modi & Ujjwal Gupta

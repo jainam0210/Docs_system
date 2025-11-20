@@ -1,0 +1,4 @@
+This project is entirely LLM generated. 
+
+For all the chats, the specstory directory contains all the chats used to build this project.
+

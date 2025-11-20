@@ -1,0 +1,4 @@
+# SpecStory project identity file
+/.project.json
+# SpecStory copilot-instructions.md backup files
+/ai_rules_backups/*
